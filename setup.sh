@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 
-# แก้ 3 บรรทัดนี้ให้ตรงกับ GitHub Repo ของคุณก่อนอัปโหลดขึ้น GitHub
+# แก้ 3 บรรทัดนี้ให้ตรงกับ GitHub Repo ของคุณ
 GITHUB_USER="${REJOIN_GITHUB_USER:-LostInSyntaxx}"
 GITHUB_REPO="${REJOIN_GITHUB_REPO:-roblox-auto-rejoin}"
 GITHUB_BRANCH="${REJOIN_GITHUB_BRANCH:-main}"
@@ -12,9 +12,10 @@ echo "=================================================="
 echo "   ติดตั้ง Roblox Auto Rejoin Manager (Termux)"
 echo "=================================================="
 
-echo "[1/4] อัปเดตและติดตั้ง Python + curl..."
+echo "[1/4] อัปเดตและติดตั้ง Python + curl + android-tools..."
 pkg update -y
 pkg install -y python curl
+pkg install -y android-tools || true
 
 echo "[2/4] เตรียมโฟลเดอร์สำหรับเก็บสคริปต์..."
 TARGET_DIR="/storage/emulated/0/Download"
@@ -53,7 +54,11 @@ echo "[4/4] สร้างคำสั่งลัด..."
 if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/bin" ]; then
   cat > "${PREFIX}/bin/rejoin" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
-su -c "export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd '${TARGET_DIR}' && python ./rejoin.py \"\$*\""
+if su -c id 2>/dev/null | grep -q "uid=0"; then
+  exec su -c "export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd '${TARGET_DIR}' && python ./rejoin.py \"\$*\""
+else
+  cd "${TARGET_DIR}" && exec python ./rejoin.py "\$@"
+fi
 EOF
   chmod +x "${PREFIX}/bin/rejoin"
 fi
@@ -62,8 +67,9 @@ echo ""
 echo "=================================================="
 echo "   ติดตั้งเสร็จสมบูรณ์!"
 echo "=================================================="
-echo "คัดลอกคำสั่งด้านล่างไปรันทุกครั้งเวลาใช้งาน:"
+echo "พิมพ์คำสั่งนี้เพื่อเปิดโปรแกรม (รองรับทั้ง Root และโหมด ADB ไม่ใช้ Root):"
 echo ""
-echo "su -c \"export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd ${TARGET_DIR} && python ./rejoin.py\""
+echo "  rejoin"
 echo ""
-echo "หรือพิมพ์สั้นๆ ว่า: rejoin"
+echo "หรือสำหรับเครื่องที่เปิด Root แล้ว:"
+echo "  su -c \"export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd ${TARGET_DIR} && python ./rejoin.py\""

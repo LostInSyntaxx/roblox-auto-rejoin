@@ -255,7 +255,97 @@ class ShellRunner:
         combined = out or err
         if self.mode == "root":
             return (rc == 0 and "uid=0" in out), combined
-        return (rc == 0 and "uid=" in out), combined
+        if rc == 0 and "uid=" in out:
+            return True, combined
+        if not combined or "no devices" in combined.lower() or "device offline" in combined.lower():
+            hint = "ไม่พบอุปกรณ์ ADB — ใช้เมนู [8] เพื่อเชื่อมต่อ ADB"
+            return False, f"{hint} ({combined})" if combined else hint
+        return False, combined
+
+
+EMULATOR_ADB_TARGETS: List[str] = [
+    "127.0.0.1:5555",
+    "10.0.2.2:5555",
+    "127.0.0.1:16384",
+    "127.0.0.1:62001",
+]
+
+
+def parse_adb_devices(output: str) -> List[Tuple[str, str]]:
+    """Parse `adb devices` stdout into [(serial, state), ...]."""
+    devices: List[Tuple[str, str]] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("list of devices"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def _run_adb_cli(args: List[str], timeout: int = 10) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["adb"] + args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except FileNotFoundError:
+        return -1, "", "ไม่พบคำสั่ง adb (กรุณารัน pkg install android-tools -y ใน Termux)"
+    except subprocess.TimeoutExpired:
+        return -1, "", f"คำสั่ง adb เกินเวลา {timeout} วินาที"
+    except OSError as exc:
+        return -1, "", str(exc)
+
+
+def list_adb_devices(timeout: int = 10) -> List[Tuple[str, str]]:
+    rc, out, _ = _run_adb_cli(["devices"], timeout=timeout)
+    if rc != 0 or not out:
+        return []
+    return parse_adb_devices(out)
+
+
+def adb_connect(target: str, timeout: int = 10) -> Tuple[bool, str]:
+    clean = target.strip()
+    if not clean:
+        return False, "กรุณาระบุ IP:PORT"
+    rc, out, err = _run_adb_cli(["connect", clean], timeout=timeout)
+    msg = (out or err).strip()
+    lower = msg.lower()
+    ok = rc == 0 and (
+        "connected to" in lower or "already connected" in lower
+    ) and "unable to" not in lower and "failed" not in lower
+    return ok, msg
+
+
+def adb_pair(target: str, pair_code: str, timeout: int = 15) -> Tuple[bool, str]:
+    clean_target = target.strip()
+    clean_code = pair_code.strip()
+    if not clean_target or not clean_code:
+        return False, "กรุณาระบุ IP:PORT และรหัสจับคู่ให้ครบ"
+    rc, out, err = _run_adb_cli(["pair", clean_target, clean_code], timeout=timeout)
+    msg = (out or err).strip()
+    ok = rc == 0 and "successfully paired" in msg.lower()
+    return ok, msg
+
+
+def auto_connect_adb(targets: Optional[List[str]] = None) -> List[str]:
+    """Return already-connected ADB serials or try connecting common emulator ADB ports."""
+    existing = [serial for serial, state in list_adb_devices() if state == "device"]
+    if existing:
+        return existing
+
+    for target in (EMULATOR_ADB_TARGETS if targets is None else targets):
+        ok, _ = adb_connect(target, timeout=5)
+        if ok:
+            break
+
+    return [serial for serial, state in list_adb_devices() if state == "device"]
 
 
 def scan_roblox_packages(shell: ShellRunner) -> List[str]:
@@ -946,9 +1036,15 @@ def _sync_legacy_fields_from_accounts(cfg: Dict[str, Any]) -> None:
 class ManagerTUI:
     """Interactive Rokid-Manager style Termux console UI."""
 
-    def __init__(self, config_path: Path) -> None:
+    def __init__(self, config_path: Path, mode_override: Optional[str] = None) -> None:
         self.config_path = config_path
         self.cfg = load_config(config_path)
+        if mode_override:
+            self.cfg["mode"] = mode_override.strip().lower()
+        elif not config_path.exists():
+            root_ok, _ = ShellRunner(mode="root").check_access()
+            if not root_ok:
+                self.cfg["mode"] = "adb"
         if not self.cfg.get("accounts"):
             self.cfg["accounts"] = normalize_accounts(self.cfg)
         self.api = RobloxApiClient()
@@ -1233,6 +1329,92 @@ class ManagerTUI:
             print(f"{Ansi.RED}[ERROR] อัปเดตไม่สำเร็จ: {exc}{Ansi.RESET}")
         self._pause()
 
+    def _menu_mode_and_adb(self) -> None:
+        while True:
+            self._clear()
+            print(f"{Ansi.CYAN}{Ansi.BOLD}=== ตั้งค่าโหมด Root / ADB (ไม่ใช้ Root / Emulator) ==={Ansi.RESET}")
+            print(f" โหมดปัจจุบัน : {Ansi.WHITE}{self.cfg.get('mode', 'root')}{Ansi.RESET}")
+            print(f" ADB Serial  : {self.cfg.get('adb_serial') or 'อัตโนมัติ (เครื่องเดียว)'}")
+            devices = list_adb_devices()
+            if devices:
+                print(" อุปกรณ์ ADB ที่พบ:")
+                for serial, state in devices:
+                    color = Ansi.GREEN if state == "device" else Ansi.YELLOW
+                    print(f"   • {serial} ({color}{state}{Ansi.RESET})")
+            else:
+                print(f" อุปกรณ์ ADB : {Ansi.DIM}ยังไม่พบอุปกรณ์ที่เชื่อมต่อ{Ansi.RESET}")
+
+            print("\n  [1] สลับเป็นโหมด ADB (ไม่ใช้ Root — VSPhone / Emulator / Wireless Debugging)")
+            print("  [2] สลับเป็นโหมด Root (su / Magisk)")
+            print("  [3] เชื่อมต่อ ADB อัตโนมัติ (สแกนพอร์ต Emulator: 5555, 16384, 62001)")
+            print("  [4] เชื่อมต่อ ADB ด้วยตนเอง (adb connect <IP:PORT>)")
+            print("  [5] จับคู่ Wireless Debugging Android 11+ (adb pair <IP:PORT> <CODE>)")
+            print("  [6] เลือก ADB Serial (กรณีเปิดหลายจอ)")
+            print("  [0] กลับหน้าเมนูหลัก")
+
+            sub = input("\nเลือก [0-6]: ").strip()
+            if sub == "0" or sub == "":
+                return
+            if sub == "1":
+                self.cfg["mode"] = "adb"
+                self._save()
+                print(f"{Ansi.GREEN}เปลี่ยนเป็นโหมด ADB แล้ว{Ansi.RESET}")
+                self._pause()
+            elif sub == "2":
+                self.cfg["mode"] = "root"
+                self._save()
+                print(f"{Ansi.GREEN}เปลี่ยนเป็นโหมด Root แล้ว{Ansi.RESET}")
+                self._pause()
+            elif sub == "3":
+                self.cfg["mode"] = "adb"
+                found = auto_connect_adb()
+                if found:
+                    if len(found) == 1 and not self.cfg.get("adb_serial"):
+                        self.cfg["adb_serial"] = found[0]
+                    self._save()
+                    print(f"{Ansi.GREEN}เชื่อมต่อ ADB สำเร็จ: {', '.join(found)}{Ansi.RESET}")
+                else:
+                    print(f"{Ansi.YELLOW}ยังไม่พบอุปกรณ์ ADB อัตโนมัติ (ตรวจสอบว่าเปิด ADB Debugging ใน Emulator แล้วหรือยัง){Ansi.RESET}")
+                self._pause()
+            elif sub == "4":
+                target = input("กรอก IP:PORT (เช่น 127.0.0.1:5555 หรือ 192.168.1.10:37521): ").strip()
+                ok, msg = adb_connect(target)
+                print(f"{Ansi.GREEN if ok else Ansi.RED}{msg}{Ansi.RESET}")
+                if ok:
+                    self.cfg["mode"] = "adb"
+                    self.cfg["adb_serial"] = target
+                    self._save()
+                self._pause()
+            elif sub == "5":
+                pair_target = input("กรอก IP:PORT สำหรับ Pair (จากเมนู Wireless Debugging): ").strip()
+                pair_code = input("กรอกรหัสจับคู่ 6 หลัก: ").strip()
+                ok, msg = adb_pair(pair_target, pair_code)
+                print(f"{Ansi.GREEN if ok else Ansi.RED}{msg}{Ansi.RESET}")
+                if ok:
+                    conn_target = input("กรอก IP:PORT สำหรับ Connect (พอร์ตหลักในหน้า Wireless Debugging): ").strip()
+                    if conn_target:
+                        c_ok, c_msg = adb_connect(conn_target)
+                        print(f"{Ansi.GREEN if c_ok else Ansi.RED}{c_msg}{Ansi.RESET}")
+                        if c_ok:
+                            self.cfg["mode"] = "adb"
+                            self.cfg["adb_serial"] = conn_target
+                            self._save()
+                self._pause()
+            elif sub == "6":
+                ready = [s for s, st in list_adb_devices() if st == "device"]
+                if not ready:
+                    print(f"{Ansi.YELLOW}ยังไม่มีอุปกรณ์ที่พร้อมใช้งาน{Ansi.RESET}")
+                else:
+                    for idx, s in enumerate(ready, start=1):
+                        print(f"  [{idx}] {s}")
+                    pick = input("เลือกเลข (หรือ Enter เพื่อล้างค่าเป็นอัตโนมัติ): ").strip()
+                    if pick == "":
+                        self.cfg["adb_serial"] = ""
+                    elif pick.isdigit() and 1 <= int(pick) <= len(ready):
+                        self.cfg["adb_serial"] = ready[int(pick) - 1]
+                    self._save()
+                self._pause()
+
     def run(self) -> int:
         while True:
             self._clear()
@@ -1244,11 +1426,12 @@ class ManagerTUI:
             print("  [5] ตั้งค่าระบบเสริม (Grace Period / Freeze / Anti-AFK)")
             print("  [6] ตรวจสอบความพร้อม (--check) & ทดสอบเปิดเกม")
             print("  [7] อัปเดตสคริปต์จาก GitHub")
+            print("  [8] ตั้งค่าโหมด Root / ADB (ไม่ใช้ Root / Emulator / Wireless ADB)")
             print("  [0] ออกจากโปรแกรม")
             print(f"{Ansi.CYAN}---------------------------------------------------{Ansi.RESET}")
 
             try:
-                choice = input("เลือกเมนู [0-7]: ").strip()
+                choice = input("เลือกเมนู [0-8]: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -1267,6 +1450,8 @@ class ManagerTUI:
                 self._menu_check_and_test()
             elif choice == "7":
                 self._menu_update_from_github()
+            elif choice == "8":
+                self._menu_mode_and_adb()
             elif choice == "0":
                 return 0
 
@@ -1434,6 +1619,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="ทดสอบปิดและเปิดแอป Roblox เข้าแมพทันที 1 ครั้ง",
     )
+    parser.add_argument(
+        "--mode",
+        choices=["root", "adb"],
+        default=None,
+        help="ระบุโหมดการทำงาน (root หรือ adb) ทับค่าใน config.json",
+    )
     args = parser.parse_args(argv)
     config_path = Path(args.config).expanduser().resolve()
 
@@ -1441,7 +1632,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_setup_wizard(config_path)
 
     if args.menu or (not args.start and not args.check and not args.test_launch):
-        return ManagerTUI(config_path).run()
+        return ManagerTUI(config_path, mode_override=args.mode).run()
 
     if not config_path.exists():
         print(
@@ -1456,6 +1647,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"อ่านไฟล์ตั้งค่าไม่สำเร็จ: {exc}", file=sys.stderr)
         return 1
+
+    if args.mode:
+        cfg["mode"] = args.mode
 
     if args.check:
         return run_diagnostics(cfg)

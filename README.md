@@ -50,6 +50,27 @@ su -c "export PATH=$PATH:/data/data/com.termux/files/usr/bin && export TERM=xter
 - **[5] ตั้งค่าระบบเสริม** — ปรับ Check Interval, Grace Period, Foreground Check, Log Error Check, Screen Freeze (`screencap`), Scheduled Restart, Anti-AFK Tap
 - **[6] ตรวจสอบความพร้อม & ทดสอบเปิดเกม**
 - **[7] อัปเดตสคริปต์จาก GitHub**
+- **[8] ตั้งค่าโหมด Root / ADB** — สลับระหว่างโหมด `root` และ `adb` (สำหรับ Emulator / VSPhone / มือถือไม่รูท), สแกนพอร์ต ADB อัตโนมัติ, `adb connect`, และจับคู่ Wireless Debugging (`adb pair`)
+
+---
+
+## สำหรับผู้ใช้ VSPhone (แก้ `No su program found`)
+
+1. เข้า **Toolbox / Settings** ของ **VSPhone** -> เปิดสวิตช์ **Root / Magisk**
+2. **รีบูต (Reboot) เครื่อง VSPhone 1 รอบ** (สำคัญมาก — ถ้าไม่รีบูตไฟล์ `su` จะยังไม่ถูกสร้าง)
+3. หลังเปิดเครื่องใหม่ ให้ดูว่ามีแอป **Magisk** บนหน้าจอ แล้วเปิด **Termux** พิมพ์ `su -c id` เพื่อกด **Grant / Allow** ในหน้าต่างแจ้งเตือนสิทธิ์ Superuser
+4. *(แนะนำสำหรับ Roblox)* ในแอป **Magisk -> Settings -> เปิด Zygisk / Configure DenyList** แล้วติ๊ก **Roblox** เพื่อกันเกมเด้งจากการตรวจจับ Root
+
+---
+
+## สำหรับ Emulator (LDPlayer / MuMu / BlueStacks / Nox) หรือมือถือไม่รูท (โหมด ADB)
+
+หากเครื่องไม่มี `su` สามารถใช้คำสั่ง `rejoin` ได้เลย (ไม่ต้องพิมพ์ `su -c`) แล้วเข้าเมนู **[8] ตั้งค่าโหมด Root / ADB**:
+- **LDPlayer / Nox:** เปิด `Settings -> Other -> ADB debugging`
+- **MuMu:** เปิด `Settings -> Other -> Enable ADB debugging`
+- **BlueStacks 5:** เปิด `Settings -> Advanced -> Enable Android Debug Bridge (ADB)`
+- จากนั้นใน Termux พิมพ์ `rejoin` -> เมนู `[8]` -> เลือก `[3] เชื่อมต่อ ADB อัตโนมัติ` (หรือ `[4] adb connect <IP:PORT>`)
+- *(หรือสามารถรัน `python rejoin.py --mode adb` จาก PowerShell บน Windows โดยตรงเพื่อคุม Emulator ทุกจอได้เลย)*
 
 ---
 

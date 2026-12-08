@@ -88,8 +88,54 @@ class TestShellAndDiscovery(unittest.TestCase):
         ]
         accs_multi = rejoin.normalize_accounts(multi_cfg)
         self.assertEqual(len(accs_multi), 2)
-        self.assertTrue(accs_multi[0]["enabled"])
+        self.assertEqual(accs_multi[0]["enabled"], True)
         self.assertFalse(accs_multi[1]["enabled"])
+
+    def test_parse_adb_devices(self):
+        sample = "\n".join(
+            [
+                "List of devices attached",
+                "127.0.0.1:5555\tdevice",
+                "emulator-5554\toffline",
+                "192.168.1.5:41235\tunauthorized",
+                "",
+            ]
+        )
+        self.assertEqual(
+            rejoin.parse_adb_devices(sample),
+            [
+                ("127.0.0.1:5555", "device"),
+                ("emulator-5554", "offline"),
+                ("192.168.1.5:41235", "unauthorized"),
+            ],
+        )
+
+    def test_adb_connect_and_auto_connect(self):
+        with unittest.mock.patch.object(
+            rejoin,
+            "_run_adb_cli",
+            side_effect=[
+                (0, "connected to 127.0.0.1:5555", ""),
+                (0, "failed to connect to 127.0.0.1:9999", ""),
+            ],
+        ):
+            ok1, _ = rejoin.adb_connect("127.0.0.1:5555")
+            ok2, _ = rejoin.adb_connect("127.0.0.1:9999")
+            self.assertTrue(ok1)
+            self.assertFalse(ok2)
+
+        with unittest.mock.patch.object(
+            rejoin,
+            "list_adb_devices",
+            side_effect=[[], [("127.0.0.1:5555", "device")]],
+        ), unittest.mock.patch.object(
+            rejoin,
+            "adb_connect",
+            return_value=(True, "connected to 127.0.0.1:5555"),
+        ) as mock_conn:
+            found = rejoin.auto_connect_adb(["127.0.0.1:5555", "10.0.2.2:5555"])
+            self.assertEqual(found, ["127.0.0.1:5555"])
+            mock_conn.assert_called_once()
 
 
 class TestRobloxClientMonitor(unittest.TestCase):
