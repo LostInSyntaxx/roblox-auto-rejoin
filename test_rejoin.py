@@ -49,6 +49,38 @@ class TestBuildLaunchUri(unittest.TestCase):
         with self.assertRaises(ValueError):
             rejoin.build_launch_uri(place_id="", private_server_url="")
 
+    def test_public_game_url_extracts_place_id(self):
+        url = "https://www.roblox.com/games/1537690962/Bee-Swarm-Simulator"
+        self.assertEqual(
+            rejoin.build_launch_uri(place_id="", private_server_url=url),
+            "roblox://placeId=1537690962",
+        )
+
+
+class TestRobloxApiClient(unittest.TestCase):
+    def test_search_games_parses_omni_search_and_handles_errors(self):
+        api = rejoin.RobloxApiClient()
+        payload = {
+            "searchResults": [
+                {
+                    "contentGroupType": "Game",
+                    "contents": [
+                        {"name": "Bee Swarm Simulator", "rootPlaceId": 1537690962, "playerCount": 25000},
+                        {"name": "Bee Swarm Simulator", "rootPlaceId": 1537690962, "playerCount": 25000},
+                        {"name": "Fisch", "rootPlaceId": 16732694052, "playerCount": 90000},
+                    ],
+                }
+            ]
+        }
+        with unittest.mock.patch.object(api, "_get_json", return_value=(200, payload)):
+            games = api.search_games("Bee Swarm")
+            self.assertEqual(len(games), 2)
+            self.assertEqual(games[0]["place_id"], "1537690962")
+            self.assertEqual(games[1]["name"], "Fisch")
+
+        with unittest.mock.patch.object(api, "_get_json", side_effect=OSError("network down")):
+            self.assertEqual(api.search_games("Fisch"), [])
+
 
 class TestShellAndDiscovery(unittest.TestCase):
     def test_shell_runner_avoids_double_su_when_already_root(self):

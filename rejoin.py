@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Roblox Auto Rejoin Manager for Rooted Android / Cloud Phones (Termux & ADB).
+"""Roblox Auto Rejoin Manager for Android (Root / Cloud Phone / ADB).
 
 Zero external dependencies (Python 3.8+ standard library only).
 """
@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,7 +31,11 @@ POPULAR_GAMES: List[Tuple[str, str]] = [
     ("Fisch", "16732694052"),
     ("Anime Vanguards", "16146832113"),
     ("Grow a Garden", "126884695634066"),
+    ("Bee Swarm Simulator", "1537690962"),
+    ("Sol's RNG", "15532962292"),
+    ("King Legacy", "4520749081"),
     ("Brookhaven RP", "4924922222"),
+    ("Adopt Me!", "920587237"),
 ]
 
 DEFAULT_ACCOUNT: Dict[str, Any] = {
@@ -52,7 +57,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "username": "",
     "user_id": 0,
     "accounts": [],
-    "update_url": "",
+    "update_url": "https://raw.githubusercontent.com/LostInSyntaxx/roblox-auto-rejoin/refs/heads/main/rejoin.py",
     "check_interval_seconds": 10,
     "presence_check_interval_seconds": 30,
     "presence_offline_strikes": 2,
@@ -112,10 +117,21 @@ class Ansi:
     WHITE = "\033[97m"
 
 
+def _extract_place_id_from_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    match = re.search(r"/games/(\d+)", parsed.path or "")
+    return match.group(1) if match else ""
+
+
 def build_launch_uri(place_id: Any = "", private_server_url: str = "") -> str:
     """Build an Android VIEW intent URI for joining a Roblox place or private server."""
     pid_str = str(place_id).strip() if place_id is not None else ""
     vip_str = str(private_server_url).strip() if private_server_url is not None else ""
+
+    if pid_str and not pid_str.isdigit():
+        extracted = _extract_place_id_from_url(pid_str)
+        if extracted:
+            pid_str = extracted
 
     if vip_str:
         if vip_str.lower().startswith("roblox://"):
@@ -124,19 +140,23 @@ def build_launch_uri(place_id: Any = "", private_server_url: str = "") -> str:
         parsed = urllib.parse.urlparse(vip_str)
         query = urllib.parse.parse_qs(parsed.query)
         link_codes = query.get("privateServerLinkCode") or query.get("linkCode")
+        url_pid = _extract_place_id_from_url(vip_str)
+
         if link_codes and link_codes[0].strip():
             code = link_codes[0].strip()
-            path_match = re.search(r"/games/(\d+)", parsed.path or "")
-            resolved_pid = path_match.group(1) if path_match else (pid_str if pid_str.isdigit() else "")
+            resolved_pid = url_pid or (pid_str if pid_str.isdigit() else "")
             if resolved_pid:
                 return f"roblox://placeId={resolved_pid}&linkCode={code}"
+
+        if url_pid and "/share" not in (parsed.path or "").lower():
+            return f"roblox://placeId={url_pid}"
 
         return vip_str
 
     if pid_str.isdigit():
         return f"roblox://placeId={pid_str}"
 
-    raise ValueError("ต้องระบุ place_id หรือ private_server_url อย่างน้อย 1 อย่าง")
+    raise ValueError("Please provide a valid Place ID or Roblox game / Private Server URL")
 
 
 def normalize_accounts(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -258,7 +278,7 @@ class ShellRunner:
         if rc == 0 and "uid=" in out:
             return True, combined
         if not combined or "no devices" in combined.lower() or "device offline" in combined.lower():
-            hint = "ไม่พบอุปกรณ์ ADB — ใช้เมนู [8] เพื่อเชื่อมต่อ ADB"
+            hint = "No ADB device found - open [8] Root / ADB Mode to connect"
             return False, f"{hint} ({combined})" if combined else hint
         return False, combined
 
@@ -296,9 +316,9 @@ def _run_adb_cli(args: List[str], timeout: int = 10) -> Tuple[int, str, str]:
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except FileNotFoundError:
-        return -1, "", "ไม่พบคำสั่ง adb (กรุณารัน pkg install android-tools -y ใน Termux)"
+        return -1, "", "adb not found (run: pkg install android-tools -y)"
     except subprocess.TimeoutExpired:
-        return -1, "", f"คำสั่ง adb เกินเวลา {timeout} วินาที"
+        return -1, "", f"adb timed out after {timeout}s"
     except OSError as exc:
         return -1, "", str(exc)
 
@@ -313,13 +333,16 @@ def list_adb_devices(timeout: int = 10) -> List[Tuple[str, str]]:
 def adb_connect(target: str, timeout: int = 10) -> Tuple[bool, str]:
     clean = target.strip()
     if not clean:
-        return False, "กรุณาระบุ IP:PORT"
+        return False, "Please enter IP:PORT"
     rc, out, err = _run_adb_cli(["connect", clean], timeout=timeout)
     msg = (out or err).strip()
     lower = msg.lower()
-    ok = rc == 0 and (
-        "connected to" in lower or "already connected" in lower
-    ) and "unable to" not in lower and "failed" not in lower
+    ok = (
+        rc == 0
+        and ("connected to" in lower or "already connected" in lower)
+        and "unable to" not in lower
+        and "failed" not in lower
+    )
     return ok, msg
 
 
@@ -327,7 +350,7 @@ def adb_pair(target: str, pair_code: str, timeout: int = 15) -> Tuple[bool, str]
     clean_target = target.strip()
     clean_code = pair_code.strip()
     if not clean_target or not clean_code:
-        return False, "กรุณาระบุ IP:PORT และรหัสจับคู่ให้ครบ"
+        return False, "Please enter both IP:PORT and 6-digit pairing code"
     rc, out, err = _run_adb_cli(["pair", clean_target, clean_code], timeout=timeout)
     msg = (out or err).strip()
     ok = rc == 0 and "successfully paired" in msg.lower()
@@ -376,6 +399,21 @@ class RobloxApiClient:
     def __init__(self, timeout: int = 10, user_agent: str = DEFAULT_USER_AGENT) -> None:
         self.timeout = timeout
         self.user_agent = user_agent
+
+    def _get_json(self, url: str) -> Tuple[int, Any]:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": self.user_agent,
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            data = json.loads(raw) if raw else {}
+            return status, data
 
     def _post_json(self, url: str, payload: Dict[str, Any]) -> Tuple[int, Any]:
         body = json.dumps(payload).encode("utf-8")
@@ -426,6 +464,49 @@ class RobloxApiClient:
         except (urllib.error.URLError, ValueError, KeyError, OSError):
             return None
         return None
+
+    def search_games(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Search public Roblox experiences by name using omni-search."""
+        clean = query.strip()
+        if not clean:
+            return []
+        params = urllib.parse.urlencode(
+            {
+                "searchQuery": clean,
+                "sessionId": str(uuid.uuid4()),
+            }
+        )
+        url = f"https://apis.roblox.com/search-api/omni-search?{params}"
+        try:
+            _, data = self._get_json(url)
+        except (urllib.error.URLError, ValueError, OSError):
+            return []
+
+        results: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for group in data.get("searchResults") or []:
+            if not isinstance(group, dict) or group.get("contentGroupType") != "Game":
+                continue
+            for item in group.get("contents") or []:
+                if not isinstance(item, dict):
+                    continue
+                root_pid = item.get("rootPlaceId")
+                if not root_pid:
+                    continue
+                pid_str = str(root_pid)
+                if pid_str in seen_ids:
+                    continue
+                seen_ids.add(pid_str)
+                results.append(
+                    {
+                        "name": str(item.get("name") or f"Place {pid_str}"),
+                        "place_id": pid_str,
+                        "player_count": int(item.get("playerCount") or 0),
+                    }
+                )
+                if len(results) >= limit:
+                    return results
+        return results
 
     def send_discord_webhook(self, webhook_url: str, message: str) -> bool:
         url = webhook_url.strip()
@@ -584,7 +665,7 @@ class RobloxClientMonitor:
             for label, pattern in DISCONNECT_LOG_PATTERNS:
                 match = pattern.search(line)
                 if match:
-                    return f"Log ตรวจพบหลุดจากเกม ({label}: {match.group(0)})"
+                    return f"Log disconnect ({label}: {match.group(0)})"
         return None
 
     def reset_freeze_timer(self, now: Optional[float] = None) -> None:
@@ -609,7 +690,7 @@ class RobloxClientMonitor:
         if self._last_screen_change_at is not None:
             frozen_for = now - self._last_screen_change_at
             if frozen_for >= self.freeze_timeout_seconds:
-                return f"หน้าจอค้างไม่เปลี่ยนแปลงนาน {int(frozen_for)} วินาที"
+                return f"Screen frozen for {int(frozen_for)}s"
         return None
 
     def send_anti_afk_tap(self) -> bool:
@@ -620,7 +701,7 @@ class RobloxClientMonitor:
         pkg_q = shlex.quote(self.package_name)
         uri_q = shlex.quote(self.launch_uri)
 
-        self._log(f"กำลังรีสตาร์ท Roblox ({reason})...")
+        self._log(f"Restarting Roblox ({reason})...")
         self.shell.run(f"am force-stop {pkg_q}")
 
         if self.relaunch_delay_seconds > 0:
@@ -635,7 +716,7 @@ class RobloxClientMonitor:
         combined = f"{out}\n{err}"
         if rc != 0 or "Error:" in combined:
             self._log(
-                "am start แบบระบุ -p ไม่สำเร็จ กำลังลองเปิด URI โดยตรง...",
+                "am start -p failed, retrying without -p...",
                 level="WARN",
             )
             cmd_fallback = f"am start -a android.intent.action.VIEW -d {uri_q}"
@@ -644,9 +725,9 @@ class RobloxClientMonitor:
 
         ok = rc == 0 and "Error:" not in combined
         if ok:
-            self._log("เปิด Roblox เข้าแมพเรียบร้อยแล้ว")
+            self._log("Roblox launched successfully")
         else:
-            self._log(f"เปิด Roblox ไม่สำเร็จ: {combined.strip()}", level="ERROR")
+            self._log(f"Failed to launch Roblox: {combined.strip()}", level="ERROR")
         return ok
 
 
@@ -695,12 +776,12 @@ class AutoRejoinRunner:
         webhook = str(self.config.get("discord_webhook_url", "")).strip()
         if webhook:
             pkg = self.monitor.package_name
-            status_txt = "สำเร็จ" if ok else "ล้มเหลว"
+            status_txt = "Success" if ok else "Failed"
             self.api.send_discord_webhook(
                 webhook,
-                f"🔄 **[Roblox Auto Rejoin]** `{pkg}`\n"
-                f"• สาเหตุ: {reason}\n"
-                f"• ผลการเปิดใหม่: {status_txt} (ครั้งที่ {self.rejoin_count})",
+                f"**[Roblox Auto Rejoin]** `{pkg}`\n"
+                f"- Reason: {reason}\n"
+                f"- Launch: {status_txt} (Count #{self.rejoin_count})",
             )
         return ok
 
@@ -708,14 +789,14 @@ class AutoRejoinRunner:
         ts = self.clock_fn() if now is None else now
 
         if self.last_launch_at is None:
-            reason = "เริ่มต้นทำงาน (Initial launch)"
+            reason = "Initial launch"
             self.trigger_rejoin(reason, now=ts)
             return reason
 
         elapsed = ts - self.last_launch_at
         max_uptime_min = float(self.config.get("max_uptime_minutes", 0) or 0)
         if max_uptime_min > 0 and elapsed >= max_uptime_min * 60.0:
-            reason = f"ครบกำหนดรีสตาร์ทตามเวลา ({int(max_uptime_min)} นาที)"
+            reason = f"Scheduled restart ({int(max_uptime_min)}m)"
             self.trigger_rejoin(reason, now=ts)
             return reason
 
@@ -733,12 +814,12 @@ class AutoRejoinRunner:
             return None
 
         if not self.monitor.is_process_running():
-            reason = "แอป Roblox ปิดตัวหรือเด้งหลุด (Process not running)"
+            reason = "Process not running (crashed/closed)"
             self.trigger_rejoin(reason, now=ts)
             return reason
 
         if self.config.get("check_foreground", True) and not self.monitor.is_in_foreground():
-            reason = "แอป Roblox ไม่อยู่หน้าจอหลัก (Not in foreground)"
+            reason = "Not in foreground"
             self.trigger_rejoin(reason, now=ts)
             return reason
 
@@ -765,14 +846,14 @@ class AutoRejoinRunner:
                 else:
                     self.presence_offline_count += 1
                     self._log(
-                        f"[{self.monitor.package_name}] Presence API แจ้งสถานะไม่ใช่ InGame "
+                        f"[{self.monitor.package_name}] Presence API not InGame "
                         f"(type={presence}, strike {self.presence_offline_count}/{offline_strikes})",
                         level="WARN",
                     )
                     if self.presence_offline_count >= offline_strikes:
                         reason = (
-                            f"Presence API หลุดจากเกม (type={presence}, "
-                            f"{self.presence_offline_count} ครั้งติด)"
+                            f"Presence API offline (type={presence}, "
+                            f"{self.presence_offline_count} strikes)"
                         )
                         self.trigger_rejoin(reason, now=ts)
                         return reason
@@ -789,7 +870,7 @@ class AutoRejoinRunner:
         interval = max(1.0, float(self.config.get("check_interval_seconds", 10)))
         wake_lock_acquired = _acquire_termux_wake_lock()
         if wake_lock_acquired:
-            self._log("เปิดใช้งาน termux-wake-lock แล้ว")
+            self._log("Acquired termux-wake-lock")
 
         stop_requested = False
 
@@ -805,7 +886,7 @@ class AutoRejoinRunner:
 
         try:
             self._log(
-                f"เริ่มทำงาน Auto Rejoin (mode={self.config.get('mode')}, "
+                f"Auto Rejoin started (mode={self.config.get('mode')}, "
                 f"package={self.monitor.package_name})"
             )
             while not stop_requested:
@@ -816,7 +897,7 @@ class AutoRejoinRunner:
         finally:
             if wake_lock_acquired:
                 _release_termux_wake_lock()
-            self._log("หยุดการทำงาน Auto Rejoin แล้ว")
+            self._log("Auto Rejoin stopped")
 
 
 class MultiAccountRunner:
@@ -842,7 +923,7 @@ class MultiAccountRunner:
 
         accounts = [acc for acc in normalize_accounts(config) if acc.get("enabled", True)]
         if not accounts:
-            raise ValueError("ไม่มีบัญชีหรือแพ็กเกจที่เปิดใช้งาน (enabled=true)")
+            raise ValueError("No enabled package/account found (enabled=true)")
 
         multi_mode = len(accounts) > 1
         for acc in accounts:
@@ -853,7 +934,6 @@ class MultiAccountRunner:
             per_cfg["username"] = acc.get("username", "")
             per_cfg["user_id"] = int(acc.get("user_id", 0) or 0)
             if multi_mode:
-                # Only one app can stay in foreground at a time when running multiple clones.
                 per_cfg["check_foreground"] = False
 
             if per_cfg["user_id"] <= 0 and str(per_cfg["username"]).strip():
@@ -889,7 +969,7 @@ class MultiAccountRunner:
                     "config": per_cfg,
                     "monitor": monitor,
                     "runner": runner,
-                    "last_event": "รอเริ่มทำงาน",
+                    "last_event": "Waiting",
                 }
             )
 
@@ -919,18 +999,17 @@ class MultiAccountRunner:
         ts = self.clock_fn() if now is None else now
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         lines = [
-            f"{Ansi.CYAN}{Ansi.BOLD}=================================================================={Ansi.RESET}",
-            f"{Ansi.CYAN}{Ansi.BOLD}   ROBLOX AUTO REJOIN MANAGER  |  LIVE DASHBOARD{Ansi.RESET}",
-            f"{Ansi.CYAN}{Ansi.BOLD}=================================================================={Ansi.RESET}",
-            f" เวลา: {Ansi.WHITE}{now_str}{Ansi.RESET}  |  โหมด: {self.config.get('mode')}  |  แพ็กเกจ: {len(self.entries)} จอ",
-            f" {'แพ็กเกจ (Package)':<24} {'ชื่อ/ID':<14} {'สถานะ':<14} {'Uptime':<9} {'Rejoin':<7} เหตุการณ์ล่าสุด",
-            f" {'-' * 24} {'-' * 14} {'-' * 12} {'-' * 9} {'-' * 7} {'-' * 22}",
+            f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}",
+            f"{Ansi.CYAN}{Ansi.BOLD}  ROBLOX AUTO REJOIN | LIVE DASHBOARD{Ansi.RESET}",
+            f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}",
+            f" Time: {now_str} | Mode: {self.config.get('mode')} | Apps: {len(self.entries)}",
+            f"{Ansi.DIM}----------------------------------------------{Ansi.RESET}",
         ]
         for entry in self.entries:
             acc = entry["account"]
             runner: AutoRejoinRunner = entry["runner"]
-            pkg = acc["package_name"][:24]
-            label = (acc.get("username") or acc.get("label") or "-")[:14]
+            pkg = acc["package_name"]
+            label = acc.get("username") or acc.get("label") or "-"
             if runner.last_launch_at is None:
                 uptime_str = "-"
             else:
@@ -938,12 +1017,14 @@ class MultiAccountRunner:
                 mins, rem_sec = divmod(sec, 60)
                 uptime_str = f"{mins}m{rem_sec:02d}s"
             status_str = self._format_presence(runner)
-            event_str = str(entry["last_event"])[:34]
             lines.append(
-                f" {pkg:<24} {label:<14} {status_str:<23} {uptime_str:<9} {runner.rejoin_count:<7} {event_str}"
+                f" {Ansi.WHITE}{pkg}{Ansi.RESET} ({label}) | {status_str}"
             )
-        lines.append(f"{Ansi.DIM}------------------------------------------------------------------{Ansi.RESET}")
-        lines.append(f"{Ansi.YELLOW} กด Ctrl+C เพื่อหยุดการทำงานและกลับสู่หน้าเมนู{Ansi.RESET}")
+            lines.append(
+                f"   Uptime: {uptime_str} | Rejoins: {runner.rejoin_count} | {entry['last_event']}"
+            )
+        lines.append(f"{Ansi.DIM}----------------------------------------------{Ansi.RESET}")
+        lines.append(f"{Ansi.YELLOW} Press Ctrl+C to stop and return to menu{Ansi.RESET}")
         return "\n".join(lines)
 
     def run_dashboard_forever(self) -> None:
@@ -1010,7 +1091,7 @@ def load_config(config_path: Path) -> Dict[str, Any]:
         with config_path.open("r", encoding="utf-8") as fh:
             user_cfg = json.load(fh)
         if not isinstance(user_cfg, dict):
-            raise ValueError("ไฟล์ config.json ต้องเป็น JSON object")
+            raise ValueError("config.json must be a JSON object")
         cfg.update(user_cfg)
     return cfg
 
@@ -1053,7 +1134,7 @@ class ManagerTUI:
         if sys.stdout.isatty():
             print("\033[2J\033[H", end="")
 
-    def _pause(self, msg: str = "กด Enter เพื่อกลับหน้าเมนู...") -> None:
+    def _pause(self, msg: str = "Press Enter to return...") -> None:
         try:
             input(f"\n{Ansi.DIM}{msg}{Ansi.RESET}")
         except EOFError:
@@ -1069,26 +1150,34 @@ class ManagerTUI:
     def _print_banner(self) -> None:
         shell = self._shell()
         access_ok, _ = shell.check_access()
-        root_badge = (
-            f"{Ansi.GREEN}OK (Root/Shell){Ansi.RESET}"
+        badge = (
+            f"{Ansi.GREEN}OK{Ansi.RESET}"
             if access_ok
             else f"{Ansi.RED}NO ACCESS{Ansi.RESET}"
         )
         accounts = normalize_accounts(self.cfg)
         enabled_count = sum(1 for a in accounts if a.get("enabled", True))
-        print(f"{Ansi.CYAN}{Ansi.BOLD}==================================================={Ansi.RESET}")
-        print(f"{Ansi.CYAN}{Ansi.BOLD}          ROBLOX AUTO REJOIN MANAGER (TERMUX)      {Ansi.RESET}")
-        print(f"{Ansi.CYAN}{Ansi.BOLD}==================================================={Ansi.RESET}")
-        print(f" สิทธิ์ระบบ : {root_badge}   |   โหมด: {self.cfg.get('mode')}")
-        print(f" แพ็กเกจ    : เปิดใช้งาน {Ansi.GREEN}{enabled_count}/{len(accounts)}{Ansi.RESET} จอ")
-        print(f" ไฟล์ตั้งค่า : {Ansi.DIM}{self.config_path}{Ansi.RESET}")
-        print(f"{Ansi.CYAN}---------------------------------------------------{Ansi.RESET}")
+        first_target = next(
+            (
+                a.get("private_server_url") or a.get("place_id")
+                for a in accounts
+                if a.get("enabled", True) and (a.get("private_server_url") or a.get("place_id"))
+            ),
+            "Not set",
+        )
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}       ROBLOX AUTO REJOIN MANAGER{Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}")
+        print(f" Access : {badge}  |  Mode: {self.cfg.get('mode')}")
+        print(f" Apps   : {Ansi.GREEN}{enabled_count}/{len(accounts)} enabled{Ansi.RESET}")
+        print(f" Target : {str(first_target)[:36]}")
+        print(f"{Ansi.CYAN}----------------------------------------------{Ansi.RESET}")
 
     def _menu_start_dashboard(self) -> None:
         shell = self._shell()
         access_ok, access_msg = shell.check_access()
         if not access_ok:
-            print(f"{Ansi.RED}[ERROR] ไม่ได้รับสิทธิ์ {self.cfg.get('mode')}: {access_msg}{Ansi.RESET}")
+            print(f"{Ansi.RED}[ERROR] {self.cfg.get('mode')} unavailable: {access_msg}{Ansi.RESET}")
             self._pause()
             return
 
@@ -1098,24 +1187,24 @@ class ManagerTUI:
         try:
             runner = MultiAccountRunner(config=self.cfg, shell=shell, api=self.api, logger=logger)
         except ValueError as exc:
-            print(f"{Ansi.RED}[ERROR] ตั้งค่ายังไม่ครบ: {exc}{Ansi.RESET}")
-            print("กรุณาเลือกเมนู [3] ตั้งค่าแมพ / ลิงก์เซิร์ฟวี ก่อนเริ่มทำงาน")
+            print(f"{Ansi.RED}[ERROR] Invalid config: {exc}{Ansi.RESET}")
+            print("Please use menu [3] Set Game / Private Server first.")
             self._pause()
             return
 
         runner.run_dashboard_forever()
-        self._pause("หยุด Live Dashboard แล้ว กด Enter เพื่อกลับเมนู...")
+        self._pause("Stopped Live Dashboard. Press Enter...")
 
     def _menu_scan_packages(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== สแกนหาแอป Roblox / แอปโคลนในเครื่อง ==={Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Scan Roblox / Cloned Packages ==={Ansi.RESET}")
         shell = self._shell()
         discovered = scan_roblox_packages(shell)
         accounts = normalize_accounts(self.cfg)
         existing_map = {a["package_name"]: a for a in accounts}
 
         if discovered:
-            print(f"{Ansi.GREEN}พบ {len(discovered)} แพ็กเกจในเครื่อง:{Ansi.RESET}")
+            print(f"{Ansi.GREEN}Found {len(discovered)} package(s):{Ansi.RESET}")
             for pkg in discovered:
                 if pkg not in existing_map:
                     new_entry = dict(DEFAULT_ACCOUNT)
@@ -1124,23 +1213,24 @@ class ManagerTUI:
                     accounts.append(new_entry)
                     existing_map[pkg] = new_entry
         else:
-            print(f"{Ansi.YELLOW}สแกนไม่พบแพ็กเกจ (หรือยังไม่มีสิทธิ์ Root) ใช้รายการเดิมที่มีอยู่{Ansi.RESET}")
+            print(f"{Ansi.YELLOW}No packages discovered (check Root/ADB access).{Ansi.RESET}")
 
         while True:
-            print("\nรายการแพ็กเกจ:")
+            print("\nPackages:")
             for idx, acc in enumerate(accounts, start=1):
                 state = f"{Ansi.GREEN}[ON ]{Ansi.RESET}" if acc.get("enabled", True) else f"{Ansi.DIM}[OFF]{Ansi.RESET}"
-                target = acc.get("private_server_url") or acc.get("place_id") or "ยังไม่ตั้งแมพ"
-                print(f"  [{idx}] {state} {acc['package_name']} ({acc.get('label', '-')}) -> {target[:40]}")
-            print("\nคำสั่ง: พิมพ์เลขเพื่อสลับเปิด/ปิด | a=เปิดทั้งหมด | n=เพิ่มแพ็กเกจเอง | 0=บันทึกและกลับ")
-            choice = input("เลือก: ").strip().lower()
-            if choice == "0" or choice == "":
+                target = acc.get("private_server_url") or acc.get("place_id") or "No game set"
+                print(f"  [{idx}] {state} {acc['package_name']} ({acc.get('label', '-')})")
+                print(f"      -> {str(target)[:40]}")
+            print("\nCmd: <num>=toggle | a=enable all | n=add | 0=save")
+            choice = input("Select: ").strip().lower()
+            if choice in ("0", ""):
                 break
             if choice == "a":
                 for acc in accounts:
                     acc["enabled"] = True
             elif choice == "n":
-                custom_pkg = input("กรอกชื่อ Package Name (เช่น com.roblox.clien1): ").strip()
+                custom_pkg = input("Package name (e.g. com.roblox.clien1): ").strip()
                 if custom_pkg and custom_pkg not in existing_map:
                     entry = dict(DEFAULT_ACCOUNT)
                     entry["package_name"] = custom_pkg
@@ -1154,45 +1244,87 @@ class ManagerTUI:
 
         self.cfg["accounts"] = accounts
         self._save()
-        print(f"{Ansi.GREEN}บันทึกรายการแพ็กเกจแล้ว{Ansi.RESET}")
+        print(f"{Ansi.GREEN}Saved package list.{Ansi.RESET}")
         self._pause()
+
+    def _search_and_pick_game(self) -> Optional[str]:
+        query = input("Enter game name to search: ").strip()
+        if not query:
+            return None
+        print("Searching Roblox...")
+        results = self.api.search_games(query, limit=10)
+        if not results:
+            print(f"{Ansi.YELLOW}No games found or network error.{Ansi.RESET}")
+            return None
+
+        print("\nSearch results:")
+        for idx, g in enumerate(results, start=1):
+            players = f"{g['player_count']:,}"
+            print(f"  [{idx}] {g['name']} ({players} playing)")
+            print(f"      Place ID: {g['place_id']}")
+        pick = input("Select number [1-10] (Enter=cancel): ").strip()
+        if pick.isdigit() and 1 <= int(pick) <= len(results):
+            chosen = results[int(pick) - 1]
+            print(f"{Ansi.GREEN}Selected: {chosen['name']} ({chosen['place_id']}){Ansi.RESET}")
+            return chosen["place_id"]
+        return None
 
     def _menu_configure_game(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== ตั้งค่าแมพ / ลิงก์เซิร์ฟวี (Private Server) ==={Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Set Game / Private Server ==={Ansi.RESET}")
         accounts = normalize_accounts(self.cfg)
         for idx, acc in enumerate(accounts, start=1):
             print(f"  [{idx}] {acc['package_name']} ({acc.get('label', '-')})")
-        print("  [A] ตั้งค่าเหมือนกันทุกแพ็กเกจ (แนะนำ)")
+        print("  [A] Apply to all packages (Recommended)")
 
-        target_choice = input("เลือกแพ็กเกจที่จะตั้งค่า (Enter = A): ").strip().lower() or "a"
+        target_choice = input("Target package (Enter=A): ").strip().lower() or "a"
         selected: List[Dict[str, Any]] = []
         if target_choice == "a":
             selected = accounts
         elif target_choice.isdigit() and 1 <= int(target_choice) <= len(accounts):
             selected = [accounts[int(target_choice) - 1]]
         else:
-            print("ตัวเลือกไม่ถูกต้อง")
+            print("Invalid selection.")
             self._pause()
             return
 
-        print("\nแมพยอดนิยม:")
+        print("\nChoose how to set your game:")
+        print("  [S] Search ANY Roblox game by name")
+        print("  [M] Enter Place ID or paste ANY Roblox URL")
+        print("\nPopular presets:")
         for idx, (name, pid) in enumerate(POPULAR_GAMES, start=1):
-            print(f"  [{idx}] {name} (Place ID: {pid})")
-        print("  [0] กรอก Place ID หรือลิงก์เซิร์ฟวีเอง")
+            print(f"  [{idx}] {name} ({pid})")
 
-        game_choice = input("เลือก (Enter = 0): ").strip() or "0"
+        game_choice = input("\nSelect [S / M / 1-10] (Enter=S): ").strip().lower() or "s"
         new_place_id = ""
         new_vip_url = ""
 
-        if game_choice.isdigit() and 1 <= int(game_choice) <= len(POPULAR_GAMES):
+        if game_choice == "s":
+            picked_pid = self._search_and_pick_game()
+            if not picked_pid:
+                self._pause()
+                return
+            new_place_id = picked_pid
+            new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+        elif game_choice.isdigit() and 1 <= int(game_choice) <= len(POPULAR_GAMES):
             name, new_place_id = POPULAR_GAMES[int(game_choice) - 1]
-            print(f"เลือกแมพ: {name} ({new_place_id})")
-            extra_vip = input("ถ้ามีลิงก์เซิร์ฟวีด้วย วางที่นี่ (ไม่มีกด Enter ข้าม): ").strip()
-            new_vip_url = extra_vip
+            print(f"Selected: {name} ({new_place_id})")
+            new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
         else:
-            new_place_id = input("กรอก Place ID (ถ้าใช้ลิงก์เซิร์ฟวีอย่างเดียวกด Enter ข้าม): ").strip()
-            new_vip_url = input("กรอกลิงก์เซิร์ฟวี / Private Server URL (ไม่มีกด Enter ข้าม): ").strip()
+            raw_input = input("Paste Place ID, Game URL, or Private Server URL: ").strip()
+            if raw_input.isdigit():
+                new_place_id = raw_input
+                new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+            elif raw_input:
+                extracted = _extract_place_id_from_url(raw_input)
+                if "privateServerLinkCode" in raw_input or "share?" in raw_input or raw_input.lower().startswith("roblox://"):
+                    new_vip_url = raw_input
+                    new_place_id = extracted
+                elif extracted:
+                    new_place_id = extracted
+                    new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+                else:
+                    new_vip_url = raw_input
 
         try:
             uri = build_launch_uri(new_place_id, new_vip_url)
@@ -1207,86 +1339,86 @@ class ManagerTUI:
 
         self.cfg["accounts"] = accounts
         self._save()
-        print(f"{Ansi.GREEN}บันทึกสำเร็จ! Launch URI: {uri}{Ansi.RESET}")
+        print(f"{Ansi.GREEN}Saved! Launch URI: {uri}{Ansi.RESET}")
         self._pause()
 
     def _menu_configure_accounts_webhook(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== ตั้งค่า Presence API & Discord Webhook ==={Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Presence API & Discord Webhook ==={Ansi.RESET}")
         accounts = normalize_accounts(self.cfg)
         for idx, acc in enumerate(accounts, start=1):
             print(
                 f"  [{idx}] {acc['package_name']} | user={acc.get('username') or '-'} "
                 f"(id={acc.get('user_id', 0)})"
             )
-        pick = input("เลือกเลขแพ็กเกจที่จะตั้งค่า Username (หรือ Enter เพื่อตั้ง Webhook อย่างเดียว): ").strip()
+        pick = input("Package # to edit (Enter=Webhook only): ").strip()
         if pick.isdigit() and 1 <= int(pick) <= len(accounts):
             acc = accounts[int(pick) - 1]
-            lbl = input(f"ชื่อเรียกหน้าจอ (เดิม: {acc.get('label', '')}): ").strip()
+            lbl = input(f"Label (current: {acc.get('label', '')}): ").strip()
             if lbl:
                 acc["label"] = lbl
-            uname = input(f"Roblox Username (ไม่ต้องใส่รหัส/Cookie) (เดิม: {acc.get('username', '')}): ").strip()
+            uname = input(f"Roblox Username (no password/cookie) (current: {acc.get('username', '')}): ").strip()
             if uname:
                 acc["username"] = uname
                 uid = self.api.resolve_username(uname)
                 if uid:
                     acc["user_id"] = uid
-                    print(f"{Ansi.GREEN}พบ User ID: {uid}{Ansi.RESET}")
+                    print(f"{Ansi.GREEN}Resolved User ID: {uid}{Ansi.RESET}")
                 else:
-                    manual = input("หาไม่พบอัตโนมัติ กรอก User ID เอง (หรือ Enter ข้าม): ").strip()
+                    manual = input("Could not auto-resolve. Enter User ID (or Enter=skip): ").strip()
                     if manual.isdigit():
                         acc["user_id"] = int(manual)
 
         webhook = input(
-            f"\nDiscord Webhook URL (เดิม: {self.cfg.get('discord_webhook_url', '') or 'ไม่มี'}): "
+            f"\nDiscord Webhook URL (current: {self.cfg.get('discord_webhook_url', '') or 'None'}): "
         ).strip()
         if webhook:
             self.cfg["discord_webhook_url"] = webhook
 
         self.cfg["accounts"] = accounts
         self._save()
-        print(f"{Ansi.GREEN}บันทึกข้อมูลเรียบร้อยแล้ว{Ansi.RESET}")
+        print(f"{Ansi.GREEN}Saved settings.{Ansi.RESET}")
         self._pause()
 
     def _menu_settings(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== ตั้งค่าระบบตรวจจับและ Anti-AFK ==={Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Detection & Anti-AFK Settings ==={Ansi.RESET}")
         prompts = [
-            ("check_interval_seconds", "รอบเช็ก (วินาที)", int),
-            ("join_grace_period_seconds", "เวลารอโหลดเข้าแมพ (วินาที)", int),
-            ("max_uptime_minutes", "รีสตาร์ทตามเวลาอัตโนมัติ (นาที, 0=ปิด)", int),
-            ("anti_afk_interval_seconds", "Anti-AFK แตะจออัตโนมัติทุกๆ (วินาที, 0=ปิด)", int),
-            ("freeze_timeout_seconds", "เวลาหน้าจอค้างก่อนรีสตาร์ท (วินาที)", int),
+            ("check_interval_seconds", "Check interval (sec)", int),
+            ("join_grace_period_seconds", "Join grace period (sec)", int),
+            ("max_uptime_minutes", "Scheduled restart (min, 0=off)", int),
+            ("anti_afk_interval_seconds", "Anti-AFK tap interval (sec, 0=off)", int),
+            ("freeze_timeout_seconds", "Freeze timeout (sec)", int),
         ]
         for key, label, caster in prompts:
             cur = self.cfg.get(key)
-            val = input(f"{label} (เดิม: {cur}): ").strip()
+            val = input(f"{label} (current: {cur}): ").strip()
             if val:
                 try:
                     self.cfg[key] = caster(val)
                 except ValueError:
-                    print(f"{Ansi.YELLOW}ข้ามค่า {key} (ไม่ใช่ตัวเลข){Ansi.RESET}")
+                    print(f"{Ansi.YELLOW}Skipped {key} (not a number){Ansi.RESET}")
 
         for key, label in (
-            ("check_foreground", "ตรวจจับแอปหลุดจากหน้าจอหลัก (y/n)"),
-            ("enable_log_detection", "ตรวจจับ Error Code ใน Log (y/n)"),
-            ("enable_freeze_detection", "ตรวจจับหน้าจอค้างด้วย screencap (y/n)"),
+            ("check_foreground", "Check foreground app (y/n)"),
+            ("enable_log_detection", "Check Roblox log errors (y/n)"),
+            ("enable_freeze_detection", "Check screen freeze via screencap (y/n)"),
         ):
             cur = "y" if self.cfg.get(key, False) else "n"
-            ans = input(f"{label} (เดิม: {cur}): ").strip().lower()
+            ans = input(f"{label} (current: {cur}): ").strip().lower()
             if ans in ("y", "yes", "1", "true"):
                 self.cfg[key] = True
             elif ans in ("n", "no", "0", "false"):
                 self.cfg[key] = False
 
         self._save()
-        print(f"{Ansi.GREEN}บันทึกการตั้งค่าแล้ว{Ansi.RESET}")
+        print(f"{Ansi.GREEN}Saved settings.{Ansi.RESET}")
         self._pause()
 
     def _menu_check_and_test(self) -> None:
         self._clear()
         run_diagnostics(self.cfg)
-        ans = input("\nต้องการทดสอบปิดและเปิดเกมเข้าแมพทันที 1 ครั้งไหม? (y/N): ").strip().lower()
+        ans = input("\nTest relaunching enabled game(s) now? (y/N): ").strip().lower()
         if ans == "y":
             shell = self._shell()
             for acc in normalize_accounts(self.cfg):
@@ -1295,22 +1427,23 @@ class ManagerTUI:
                 try:
                     uri = build_launch_uri(acc.get("place_id", ""), acc.get("private_server_url", ""))
                 except ValueError as exc:
-                    print(f"{Ansi.RED}[{acc['package_name']}] ข้าม: {exc}{Ansi.RESET}")
+                    print(f"{Ansi.RED}[{acc['package_name']}] Skipped: {exc}{Ansi.RESET}")
                     continue
                 mon = RobloxClientMonitor(shell, acc["package_name"], uri)
-                mon.relaunch("ทดสอบเปิดเกมจากเมนู")
+                mon.relaunch("Manual test launch")
         self._pause()
 
     def _menu_update_from_github(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== อัปเดตสคริปต์จาก GitHub ==={Ansi.RESET}")
+        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Update Script from GitHub ==={Ansi.RESET}")
         default_url = (
             str(self.cfg.get("update_url") or "").strip()
             or os.environ.get("REJOIN_UPDATE_URL", "").strip()
+            or DEFAULT_CONFIG["update_url"]
         )
-        url = input(f"Raw URL ของ rejoin.py (เดิม: {default_url or 'ไม่มี'}): ").strip() or default_url
+        url = input(f"Raw URL (Enter=default): ").strip() or default_url
         if not url:
-            print(f"{Ansi.YELLOW}ยังไม่ได้ระบุ URL สำหรับอัปเดต{Ansi.RESET}")
+            print(f"{Ansi.YELLOW}No update URL provided.{Ansi.RESET}")
             self._pause()
             return
 
@@ -1319,51 +1452,51 @@ class ManagerTUI:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 content = resp.read().decode("utf-8", errors="replace")
             if not content.startswith("#!/usr/bin/env python3") or "def main(" not in content:
-                raise ValueError("ไฟล์ที่ดาวน์โหลดไม่ใช่สคริปต์ rejoin.py ที่ถูกต้อง")
+                raise ValueError("Downloaded file is not a valid rejoin.py script")
             target = Path(__file__).resolve()
             target.write_text(content, encoding="utf-8")
             self.cfg["update_url"] = url
             self._save()
-            print(f"{Ansi.GREEN}อัปเดต {target.name} สำเร็จ! กรุณารันสคริปต์ใหม่อีกครั้ง{Ansi.RESET}")
+            print(f"{Ansi.GREEN}Updated {target.name}! Please restart the script.{Ansi.RESET}")
         except (urllib.error.URLError, ValueError, OSError) as exc:
-            print(f"{Ansi.RED}[ERROR] อัปเดตไม่สำเร็จ: {exc}{Ansi.RESET}")
+            print(f"{Ansi.RED}[ERROR] Update failed: {exc}{Ansi.RESET}")
         self._pause()
 
     def _menu_mode_and_adb(self) -> None:
         while True:
             self._clear()
-            print(f"{Ansi.CYAN}{Ansi.BOLD}=== ตั้งค่าโหมด Root / ADB (ไม่ใช้ Root / Emulator) ==={Ansi.RESET}")
-            print(f" โหมดปัจจุบัน : {Ansi.WHITE}{self.cfg.get('mode', 'root')}{Ansi.RESET}")
-            print(f" ADB Serial  : {self.cfg.get('adb_serial') or 'อัตโนมัติ (เครื่องเดียว)'}")
+            print(f"{Ansi.CYAN}{Ansi.BOLD}=== Root / ADB Mode Settings ==={Ansi.RESET}")
+            print(f" Current mode : {Ansi.WHITE}{self.cfg.get('mode', 'root')}{Ansi.RESET}")
+            print(f" ADB serial   : {self.cfg.get('adb_serial') or 'Auto (single device)'}")
             devices = list_adb_devices()
             if devices:
-                print(" อุปกรณ์ ADB ที่พบ:")
+                print(" ADB devices:")
                 for serial, state in devices:
                     color = Ansi.GREEN if state == "device" else Ansi.YELLOW
-                    print(f"   • {serial} ({color}{state}{Ansi.RESET})")
+                    print(f"   - {serial} ({color}{state}{Ansi.RESET})")
             else:
-                print(f" อุปกรณ์ ADB : {Ansi.DIM}ยังไม่พบอุปกรณ์ที่เชื่อมต่อ{Ansi.RESET}")
+                print(f" ADB devices  : {Ansi.DIM}None connected{Ansi.RESET}")
 
-            print("\n  [1] สลับเป็นโหมด ADB (ไม่ใช้ Root — VSPhone / Emulator / Wireless Debugging)")
-            print("  [2] สลับเป็นโหมด Root (su / Magisk)")
-            print("  [3] เชื่อมต่อ ADB อัตโนมัติ (สแกนพอร์ต Emulator: 5555, 16384, 62001)")
-            print("  [4] เชื่อมต่อ ADB ด้วยตนเอง (adb connect <IP:PORT>)")
-            print("  [5] จับคู่ Wireless Debugging Android 11+ (adb pair <IP:PORT> <CODE>)")
-            print("  [6] เลือก ADB Serial (กรณีเปิดหลายจอ)")
-            print("  [0] กลับหน้าเมนูหลัก")
+            print("\n  [1] Switch to ADB Mode (No-Root / Emulator)")
+            print("  [2] Switch to Root Mode (su / Magisk)")
+            print("  [3] Auto-Connect ADB (Emulator ports)")
+            print("  [4] Manual ADB Connect (IP:PORT)")
+            print("  [5] Pair Wireless Debugging (Android 11+)")
+            print("  [6] Select ADB Serial (Multi-instance)")
+            print("  [0] Back to Main Menu")
 
-            sub = input("\nเลือก [0-6]: ").strip()
-            if sub == "0" or sub == "":
+            sub = input("\nSelect [0-6]: ").strip()
+            if sub in ("0", ""):
                 return
             if sub == "1":
                 self.cfg["mode"] = "adb"
                 self._save()
-                print(f"{Ansi.GREEN}เปลี่ยนเป็นโหมด ADB แล้ว{Ansi.RESET}")
+                print(f"{Ansi.GREEN}Switched to ADB mode.{Ansi.RESET}")
                 self._pause()
             elif sub == "2":
                 self.cfg["mode"] = "root"
                 self._save()
-                print(f"{Ansi.GREEN}เปลี่ยนเป็นโหมด Root แล้ว{Ansi.RESET}")
+                print(f"{Ansi.GREEN}Switched to Root mode.{Ansi.RESET}")
                 self._pause()
             elif sub == "3":
                 self.cfg["mode"] = "adb"
@@ -1372,12 +1505,12 @@ class ManagerTUI:
                     if len(found) == 1 and not self.cfg.get("adb_serial"):
                         self.cfg["adb_serial"] = found[0]
                     self._save()
-                    print(f"{Ansi.GREEN}เชื่อมต่อ ADB สำเร็จ: {', '.join(found)}{Ansi.RESET}")
+                    print(f"{Ansi.GREEN}Connected ADB: {', '.join(found)}{Ansi.RESET}")
                 else:
-                    print(f"{Ansi.YELLOW}ยังไม่พบอุปกรณ์ ADB อัตโนมัติ (ตรวจสอบว่าเปิด ADB Debugging ใน Emulator แล้วหรือยัง){Ansi.RESET}")
+                    print(f"{Ansi.YELLOW}No ADB devices found. Enable ADB Debugging in your Emulator/Phone.{Ansi.RESET}")
                 self._pause()
             elif sub == "4":
-                target = input("กรอก IP:PORT (เช่น 127.0.0.1:5555 หรือ 192.168.1.10:37521): ").strip()
+                target = input("Enter IP:PORT (e.g. 127.0.0.1:5555): ").strip()
                 ok, msg = adb_connect(target)
                 print(f"{Ansi.GREEN if ok else Ansi.RED}{msg}{Ansi.RESET}")
                 if ok:
@@ -1386,12 +1519,12 @@ class ManagerTUI:
                     self._save()
                 self._pause()
             elif sub == "5":
-                pair_target = input("กรอก IP:PORT สำหรับ Pair (จากเมนู Wireless Debugging): ").strip()
-                pair_code = input("กรอกรหัสจับคู่ 6 หลัก: ").strip()
+                pair_target = input("Pairing IP:PORT (from Wireless Debugging): ").strip()
+                pair_code = input("6-digit pairing code: ").strip()
                 ok, msg = adb_pair(pair_target, pair_code)
                 print(f"{Ansi.GREEN if ok else Ansi.RED}{msg}{Ansi.RESET}")
                 if ok:
-                    conn_target = input("กรอก IP:PORT สำหรับ Connect (พอร์ตหลักในหน้า Wireless Debugging): ").strip()
+                    conn_target = input("Connect IP:PORT (main Wireless Debugging port): ").strip()
                     if conn_target:
                         c_ok, c_msg = adb_connect(conn_target)
                         print(f"{Ansi.GREEN if c_ok else Ansi.RED}{c_msg}{Ansi.RESET}")
@@ -1403,11 +1536,11 @@ class ManagerTUI:
             elif sub == "6":
                 ready = [s for s, st in list_adb_devices() if st == "device"]
                 if not ready:
-                    print(f"{Ansi.YELLOW}ยังไม่มีอุปกรณ์ที่พร้อมใช้งาน{Ansi.RESET}")
+                    print(f"{Ansi.YELLOW}No ready ADB devices found.{Ansi.RESET}")
                 else:
                     for idx, s in enumerate(ready, start=1):
                         print(f"  [{idx}] {s}")
-                    pick = input("เลือกเลข (หรือ Enter เพื่อล้างค่าเป็นอัตโนมัติ): ").strip()
+                    pick = input("Select # (Enter=Auto): ").strip()
                     if pick == "":
                         self.cfg["adb_serial"] = ""
                     elif pick.isdigit() and 1 <= int(pick) <= len(ready):
@@ -1419,19 +1552,19 @@ class ManagerTUI:
         while True:
             self._clear()
             self._print_banner()
-            print("  [1] เริ่ม Auto Rejoin (เปิดหน้า Live Dashboard)")
-            print("  [2] สแกนหาแอป Roblox / แอปโคลนในเครื่องอัตโนมัติ")
-            print("  [3] ตั้งค่าแมพ / ลิงก์เซิร์ฟวี (Private Server)")
-            print("  [4] ตั้งค่า Username (Presence API) & Discord Webhook")
-            print("  [5] ตั้งค่าระบบเสริม (Grace Period / Freeze / Anti-AFK)")
-            print("  [6] ตรวจสอบความพร้อม (--check) & ทดสอบเปิดเกม")
-            print("  [7] อัปเดตสคริปต์จาก GitHub")
-            print("  [8] ตั้งค่าโหมด Root / ADB (ไม่ใช้ Root / Emulator / Wireless ADB)")
-            print("  [0] ออกจากโปรแกรม")
-            print(f"{Ansi.CYAN}---------------------------------------------------{Ansi.RESET}")
+            print("  [1] Start Auto Rejoin (Live Dashboard)")
+            print("  [2] Scan Roblox / Cloned Packages")
+            print("  [3] Set Game / Search Map / VIP Link")
+            print("  [4] Set Username (Presence) & Discord")
+            print("  [5] Detection & Anti-AFK Settings")
+            print("  [6] Run Diagnostics & Test Launch")
+            print("  [7] Update Script from GitHub")
+            print("  [8] Root / ADB Mode (No-Root / Emulator)")
+            print("  [0] Exit")
+            print(f"{Ansi.CYAN}----------------------------------------------{Ansi.RESET}")
 
             try:
-                choice = input("เลือกเมนู [0-8]: ").strip()
+                choice = input("Select [0-8]: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -1457,45 +1590,46 @@ class ManagerTUI:
 
 
 def run_setup_wizard(config_path: Path) -> int:
-    print("=== ตั้งค่า Roblox Auto Rejoin ===")
+    print("=== Roblox Auto Rejoin Quick Setup ===")
     existing = load_config(config_path) if config_path.exists() else dict(DEFAULT_CONFIG)
 
-    mode = input(f"โหมดการทำงาน [root/adb] (ค่าเดิม: {existing['mode']}): ").strip()
+    mode = input(f"Mode [root/adb] (current: {existing['mode']}): ").strip()
     if mode:
         existing["mode"] = mode.lower()
 
     if existing["mode"] == "adb":
         serial = input(
-            f"ADB Serial (เว้นว่างถ้าต่อเครื่องเดียว) (ค่าเดิม: {existing['adb_serial']}): "
+            f"ADB Serial (Enter=auto) (current: {existing['adb_serial']}): "
         ).strip()
         existing["adb_serial"] = serial
 
     pkg = input(
-        f"Package Name ของ Roblox (ค่าเดิม: {existing['package_name']}): "
+        f"Roblox Package Name (current: {existing['package_name']}): "
     ).strip()
     if pkg:
         existing["package_name"] = pkg
 
     place_id = input(
-        f"Place ID ของแมพ (ถ้าใช้ลิงก์เซิร์ฟวีอย่างเดียวกด Enter ข้ามได้) (ค่าเดิม: {existing['place_id']}): "
+        f"Place ID or Game URL (Enter=skip) (current: {existing['place_id']}): "
     ).strip()
     if place_id:
-        existing["place_id"] = place_id
+        extracted = _extract_place_id_from_url(place_id)
+        existing["place_id"] = extracted or place_id
 
     vip_url = input(
-        f"ลิงก์เซิร์ฟวี / Private Server URL (เว้นว่างได้) (ค่าเดิม: {existing['private_server_url']}): "
+        f"Private Server URL (Enter=skip) (current: {existing['private_server_url']}): "
     ).strip()
     if vip_url:
         existing["private_server_url"] = vip_url
 
     try:
         uri = build_launch_uri(existing.get("place_id", ""), existing.get("private_server_url", ""))
-        print(f"URI สำหรับเปิดแมพ: {uri}")
+        print(f"Launch URI: {uri}")
     except ValueError as exc:
-        print(f"คำเตือน: {exc}", file=sys.stderr)
+        print(f"Warning: {exc}", file=sys.stderr)
 
     username = input(
-        f"ชื่อผู้ใช้ Roblox สำหรับเช็ก Presence API (ไม่ใช้รหัส/Cookie, เว้นว่างได้) (ค่าเดิม: {existing['username']}): "
+        f"Roblox Username for Presence API (optional) (current: {existing['username']}): "
     ).strip()
     if username:
         existing["username"] = username
@@ -1503,14 +1637,14 @@ def run_setup_wizard(config_path: Path) -> int:
         resolved_id = api.resolve_username(username)
         if resolved_id:
             existing["user_id"] = resolved_id
-            print(f"พบ User ID: {resolved_id}")
+            print(f"Resolved User ID: {resolved_id}")
         else:
-            manual_id = input("ไม่พบ User ID อัตโนมัติ กรอก User ID เอง (หรือ Enter เพื่อข้าม): ").strip()
+            manual_id = input("Could not resolve automatically. Enter User ID (Enter=skip): ").strip()
             if manual_id.isdigit():
                 existing["user_id"] = int(manual_id)
 
     webhook = input(
-        f"Discord Webhook URL สำหรับแจ้งเตือน (เว้นว่างได้) (ค่าเดิม: {existing['discord_webhook_url']}): "
+        f"Discord Webhook URL (optional) (current: {existing['discord_webhook_url']}): "
     ).strip()
     if webhook:
         existing["discord_webhook_url"] = webhook
@@ -1528,33 +1662,33 @@ def run_setup_wizard(config_path: Path) -> int:
         )
 
     save_config(config_path, existing)
-    print(f"\nบันทึกการตั้งค่าไปที่: {config_path}")
-    print("ขั้นตอนถัดไป:")
-    print(f"  1. เปิดเมนูจัดการ: python rejoin.py --config {config_path.name}")
-    print(f"  2. ตรวจสอบระบบ:  python rejoin.py --config {config_path.name} --check")
-    print(f"  3. เริ่มทันที:    python rejoin.py --config {config_path.name} --start")
+    print(f"\nSaved config to: {config_path}")
+    print("Next steps:")
+    print(f"  1. Open Manager : python rejoin.py --config {config_path.name}")
+    print(f"  2. Diagnostics  : python rejoin.py --config {config_path.name} --check")
+    print(f"  3. Direct Start : python rejoin.py --config {config_path.name} --start")
     return 0
 
 
 def run_diagnostics(cfg: Dict[str, Any]) -> int:
-    print("=== ตรวจสอบความพร้อม Roblox Auto Rejoin ===")
+    print("=== Roblox Auto Rejoin Diagnostics ===")
     all_ok = True
 
     shell = ShellRunner(mode=cfg["mode"], adb_serial=cfg.get("adb_serial", ""))
     access_ok, access_msg = shell.check_access()
-    print(f"[{'OK' if access_ok else 'FAIL'}] สิทธิ์ {cfg['mode']}: {access_msg or 'ไม่มี output'}")
+    print(f"[{'OK' if access_ok else 'FAIL'}] {cfg['mode']} access: {access_msg or 'no output'}")
     if not access_ok:
         all_ok = False
 
     api = RobloxApiClient()
     accounts = [a for a in normalize_accounts(cfg) if a.get("enabled", True)]
     if not accounts:
-        print("[FAIL] ไม่มีแพ็กเกจที่เปิดใช้งาน (enabled=true)")
+        print("[FAIL] No enabled accounts found (enabled=true)")
         return 1
 
     for acc in accounts:
         pkg = acc["package_name"]
-        print(f"\n--- แพ็กเกจ: {pkg} ---")
+        print(f"\n--- Package: {pkg} ---")
         try:
             uri = build_launch_uri(acc.get("place_id", ""), acc.get("private_server_url", ""))
             print(f"[OK] Launch URI: {uri}")
@@ -1565,7 +1699,7 @@ def run_diagnostics(cfg: Dict[str, Any]) -> int:
 
         monitor = RobloxClientMonitor(shell=shell, package_name=pkg, launch_uri=uri)
         pkg_ok = monitor.is_package_installed()
-        print(f"[{'OK' if pkg_ok else 'FAIL'}] แอป {pkg}: {'ติดตั้งแล้ว' if pkg_ok else 'ไม่พบแพ็กเกจ'}")
+        print(f"[{'OK' if pkg_ok else 'FAIL'}] Package {pkg}: {'installed' if pkg_ok else 'not found'}")
         if not pkg_ok:
             all_ok = False
 
@@ -1578,52 +1712,52 @@ def run_diagnostics(cfg: Dict[str, Any]) -> int:
             if presence is not None:
                 print(f"[OK] Roblox Presence API (userId={user_id}): userPresenceType={presence}")
             else:
-                print(f"[WARN] Roblox Presence API (userId={user_id}): เชื่อมต่อไม่สำเร็จ")
+                print(f"[WARN] Roblox Presence API (userId={user_id}): request failed")
         else:
-            print("[SKIP] Roblox Presence API: ไม่ได้ตั้งค่า username/user_id")
+            print("[SKIP] Roblox Presence API: no username/user_id set")
 
     return 0 if all_ok else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Roblox Auto Rejoin Manager สำหรับ Android (Root / Cloud Phone / ADB)"
+        description="Roblox Auto Rejoin Manager for Android (Root / Cloud Phone / ADB)"
     )
     parser.add_argument(
         "--config",
         default=str(Path(__file__).resolve().parent / "config.json"),
-        help="พาธไปยังไฟล์ config.json",
+        help="Path to config.json",
     )
     parser.add_argument(
         "--menu",
         action="store_true",
-        help="เปิดหน้าเมนูจัดการแบบโต้ตอบ (ค่าเริ่มต้นเมื่อไม่ระบุแฟล็ก)",
+        help="Open interactive TUI manager (default when no action flags given)",
     )
     parser.add_argument(
         "--start",
         action="store_true",
-        help="ข้ามหน้าเมนูและเริ่ม Auto Rejoin Live Dashboard ทันที",
+        help="Skip menu and start Auto Rejoin Live Dashboard directly",
     )
     parser.add_argument(
         "--setup",
         action="store_true",
-        help="เปิดวิซาร์ดตั้งค่าแบบย่อเพื่อสร้าง/แก้ไข config.json",
+        help="Run quick CLI setup wizard to create/update config.json",
     )
     parser.add_argument(
         "--check",
         action="store_true",
-        help="ตรวจสอบสิทธิ์ Root/ADB, แอป Roblox, URI และ Presence API",
+        help="Check Root/ADB access, Roblox package, URI, and Presence API",
     )
     parser.add_argument(
         "--test-launch",
         action="store_true",
-        help="ทดสอบปิดและเปิดแอป Roblox เข้าแมพทันที 1 ครั้ง",
+        help="Force-stop and launch configured Roblox package(s) once",
     )
     parser.add_argument(
         "--mode",
         choices=["root", "adb"],
         default=None,
-        help="ระบุโหมดการทำงาน (root หรือ adb) ทับค่าใน config.json",
+        help="Override execution mode (root or adb)",
     )
     args = parser.parse_args(argv)
     config_path = Path(args.config).expanduser().resolve()
@@ -1636,8 +1770,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not config_path.exists():
         print(
-            f"ไม่พบไฟล์ตั้งค่า: {config_path}\n"
-            f"รัน `python {Path(__file__).name}` (เพื่อเปิดเมนู) หรือ `--setup` ก่อนใช้งาน",
+            f"Config file not found: {config_path}\n"
+            f"Run `python {Path(__file__).name}` (menu) or `--setup` first.",
             file=sys.stderr,
         )
         return 1
@@ -1645,7 +1779,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         cfg = load_config(config_path)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"อ่านไฟล์ตั้งค่าไม่สำเร็จ: {exc}", file=sys.stderr)
+        print(f"Failed to read config: {exc}", file=sys.stderr)
         return 1
 
     if args.mode:
@@ -1658,7 +1792,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     access_ok, access_msg = shell.check_access()
     if not access_ok:
         print(
-            f"ไม่สามารถเข้าถึงสิทธิ์ {cfg['mode']} ได้ ({access_msg})",
+            f"Cannot access {cfg['mode']} shell ({access_msg})",
             file=sys.stderr,
         )
         return 1
@@ -1672,7 +1806,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 uri = build_launch_uri(acc.get("place_id", ""), acc.get("private_server_url", ""))
             except ValueError as exc:
-                print(f"[{acc['package_name']}] ตั้งค่าไม่ถูกต้อง: {exc}", file=sys.stderr)
+                print(f"[{acc['package_name']}] Invalid config: {exc}", file=sys.stderr)
                 ok_all = False
                 continue
             mon = RobloxClientMonitor(
@@ -1681,7 +1815,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 launch_uri=uri,
                 relaunch_delay_seconds=float(cfg.get("relaunch_delay_seconds", 4)),
             )
-            if not mon.relaunch("ทดสอบเปิดแมพ (--test-launch)"):
+            if not mon.relaunch("Manual test launch (--test-launch)"):
                 ok_all = False
         return 0 if ok_all else 1
 
@@ -1691,7 +1825,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         runner = MultiAccountRunner(config=cfg, shell=shell, api=api, logger=logger)
     except ValueError as exc:
-        print(f"ตั้งค่าไม่ถูกต้อง: {exc}", file=sys.stderr)
+        print(f"Invalid config: {exc}", file=sys.stderr)
         return 1
 
     runner.run_dashboard_forever()
