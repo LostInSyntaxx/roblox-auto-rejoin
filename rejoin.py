@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 12) RobloxAutoRejoin/1.0"
 
 POPULAR_GAMES: List[Tuple[str, str]] = [
+    ("Anime Crusaders X", "107573139811370"),
     ("Blox Fruits", "2753915549"),
     ("Pet Simulator 99", "8737899170"),
     ("Fisch", "16732694052"),
@@ -42,7 +43,7 @@ DEFAULT_ACCOUNT: Dict[str, Any] = {
     "package_name": "com.roblox.client",
     "enabled": True,
     "label": "Main",
-    "place_id": "",
+    "place_id": "107573139811370",
     "private_server_url": "",
     "username": "",
     "user_id": 0,
@@ -52,7 +53,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "root",
     "adb_serial": "",
     "package_name": "com.roblox.client",
-    "place_id": "",
+    "place_id": "107573139811370",
     "private_server_url": "",
     "username": "",
     "user_id": 0,
@@ -1295,7 +1296,11 @@ class ManagerTUI:
         for idx, (name, pid) in enumerate(POPULAR_GAMES, start=1):
             print(f"  [{idx}] {name} ({pid})")
 
-        game_choice = input("\nSelect [S / M / 1-10] (Enter=S): ").strip().lower() or "s"
+        raw_choice = (
+            input(f"\nSelect [S / M / 1-{len(POPULAR_GAMES)}] or ID/URL (Enter=1): ").strip()
+            or "1"
+        )
+        game_choice = raw_choice.lower()
         new_place_id = ""
         new_vip_url = ""
 
@@ -1311,7 +1316,11 @@ class ManagerTUI:
             print(f"Selected: {name} ({new_place_id})")
             new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
         else:
-            raw_input = input("Paste Place ID, Game URL, or Private Server URL: ").strip()
+            raw_input = (
+                input("Paste Place ID, Game URL, or Private Server URL: ").strip()
+                if game_choice == "m"
+                else raw_choice
+            )
             if raw_input.isdigit():
                 new_place_id = raw_input
                 new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()

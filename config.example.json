@@ -2,7 +2,7 @@
   "mode": "root",
   "adb_serial": "",
   "package_name": "com.roblox.client",
-  "place_id": "2753915549",
+  "place_id": "107573139811370",
   "private_server_url": "",
   "username": "",
   "user_id": 0,
@@ -11,7 +11,7 @@
       "package_name": "com.roblox.client",
       "enabled": true,
       "label": "Main",
-      "place_id": "2753915549",
+      "place_id": "107573139811370",
       "private_server_url": "",
       "username": "",
       "user_id": 0
