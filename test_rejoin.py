@@ -1,0 +1,351 @@
+import unittest
+from unittest.mock import MagicMock
+
+import rejoin
+
+
+class FakeShell:
+    def __init__(self, handler=None):
+        self.commands = []
+        self.handler = handler or (lambda cmd: (0, "", ""))
+
+    def run(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        return self.handler(cmd)
+
+    def check_access(self):
+        return True, "uid=0(root)"
+
+
+class TestBuildLaunchUri(unittest.TestCase):
+    def test_place_id_only(self):
+        self.assertEqual(
+            rejoin.build_launch_uri(place_id="2753915549", private_server_url=""),
+            "roblox://placeId=2753915549",
+        )
+
+    def test_classic_vip_link(self):
+        url = "https://www.roblox.com/games/2753915549/Blox-Fruits?privateServerLinkCode=1234567890"
+        self.assertEqual(
+            rejoin.build_launch_uri(place_id="", private_server_url=url),
+            "roblox://placeId=2753915549&linkCode=1234567890",
+        )
+
+    def test_share_server_link_kept_intact(self):
+        url = "https://www.roblox.com/share?code=abc123def&type=Server"
+        self.assertEqual(
+            rejoin.build_launch_uri(place_id="2753915549", private_server_url=url),
+            url,
+        )
+
+    def test_raw_roblox_scheme_kept_intact(self):
+        uri = "roblox://placeId=123&linkCode=999"
+        self.assertEqual(
+            rejoin.build_launch_uri(place_id="", private_server_url=uri),
+            uri,
+        )
+
+    def test_empty_inputs_raise(self):
+        with self.assertRaises(ValueError):
+            rejoin.build_launch_uri(place_id="", private_server_url="")
+
+
+class TestShellAndDiscovery(unittest.TestCase):
+    def test_shell_runner_avoids_double_su_when_already_root(self):
+        root_shell = rejoin.ShellRunner(mode="root", is_root_fn=lambda: True)
+        self.assertEqual(root_shell._build_command("id"), ["sh", "-c", "id"])
+
+        non_root_shell = rejoin.ShellRunner(mode="root", is_root_fn=lambda: False)
+        self.assertEqual(non_root_shell._build_command("id"), ["su", "-c", "id"])
+
+    def test_scan_roblox_packages_finds_main_and_clones(self):
+        pm_output = "\n".join(
+            [
+                "package:com.android.settings",
+                "package:com.roblox.clien2",
+                "package:com.roblox.client",
+                "package:com.whatsapp",
+                "package:com.rbx.clone1",
+                "package:com.roblox.client",
+            ]
+        )
+        shell = FakeShell(lambda cmd: (0, pm_output, "") if cmd == "pm list packages" else (1, "", ""))
+        pkgs = rejoin.scan_roblox_packages(shell)
+        self.assertEqual(pkgs, ["com.roblox.client", "com.rbx.clone1", "com.roblox.clien2"])
+
+    def test_normalize_accounts_legacy_and_array(self):
+        legacy_cfg = dict(rejoin.DEFAULT_CONFIG)
+        legacy_cfg.update({"package_name": "com.roblox.client", "place_id": "2753915549", "username": "Tester"})
+        accs = rejoin.normalize_accounts(legacy_cfg)
+        self.assertEqual(len(accs), 1)
+        self.assertEqual(accs[0]["package_name"], "com.roblox.client")
+        self.assertEqual(accs[0]["place_id"], "2753915549")
+
+        multi_cfg = dict(rejoin.DEFAULT_CONFIG)
+        multi_cfg["accounts"] = [
+            {"package_name": "com.roblox.client", "place_id": "111", "enabled": True},
+            {"package_name": "com.roblox.clien1", "place_id": "222", "enabled": False},
+        ]
+        accs_multi = rejoin.normalize_accounts(multi_cfg)
+        self.assertEqual(len(accs_multi), 2)
+        self.assertTrue(accs_multi[0]["enabled"])
+        self.assertFalse(accs_multi[1]["enabled"])
+
+
+class TestRobloxClientMonitor(unittest.TestCase):
+    def test_process_running_checks_numeric_pid(self):
+        shell = FakeShell(lambda cmd: (0, "14322 14390", "") if cmd.startswith("pidof") else (1, "", ""))
+        mon = rejoin.RobloxClientMonitor(shell, "com.roblox.client", "roblox://placeId=1")
+        self.assertTrue(mon.is_process_running())
+
+        shell_down = FakeShell(lambda cmd: (1, "", ""))
+        mon_down = rejoin.RobloxClientMonitor(shell_down, "com.roblox.client", "roblox://placeId=1")
+        self.assertFalse(mon_down.is_process_running())
+
+    def test_foreground_detection_android_versions_and_fallback(self):
+        shell_top = FakeShell(
+            lambda cmd: (
+                0,
+                "  topResumedActivity=ActivityRecord{abc u0 com.roblox.client/.ActivityStartup t12}",
+                "",
+            )
+            if "dumpsys activity activities" in cmd
+            else (0, "", "")
+        )
+        mon = rejoin.RobloxClientMonitor(shell_top, "com.roblox.client", "roblox://placeId=1")
+        self.assertTrue(mon.is_in_foreground())
+
+        shell_bg = FakeShell(
+            lambda cmd: (
+                0,
+                "  mResumedActivity: ActivityRecord{xyz u0 com.android.launcher3/.Launcher t1}",
+                "",
+            )
+            if "dumpsys activity activities" in cmd
+            else (0, "", "")
+        )
+        mon_bg = rejoin.RobloxClientMonitor(shell_bg, "com.roblox.client", "roblox://placeId=1")
+        self.assertFalse(mon_bg.is_in_foreground())
+
+        shell_win = FakeShell(
+            lambda cmd: (0, "other stuff", "")
+            if "dumpsys activity activities" in cmd
+            else (0, "  mCurrentFocus=Window{123 u0 com.roblox.client/com.roblox.client.ActivityNativeMain}", "")
+        )
+        mon_win = rejoin.RobloxClientMonitor(shell_win, "com.roblox.client", "roblox://placeId=1")
+        self.assertTrue(mon_win.is_in_foreground())
+
+        shell_empty = FakeShell(lambda cmd: (0, "", ""))
+        mon_empty = rejoin.RobloxClientMonitor(shell_empty, "com.roblox.client", "roblox://placeId=1")
+        self.assertTrue(mon_empty.is_in_foreground())
+
+    def test_log_disconnect_ignores_baseline_catches_errors_and_handles_rotation(self):
+        state = {
+            "latest": "/data/data/com.roblox.client/files/appData/logs/log1.log",
+            "lines": [
+                "2026-12-08 Info: Started",
+                "2026-12-08 Error Code: 277",
+            ],
+        }
+
+        def handler(cmd):
+            if "for d in" in cmd:
+                return (0, state["latest"], "")
+            if cmd.startswith("wc -l <"):
+                return (0, str(len(state["lines"])), "")
+            if cmd.startswith("sed -n"):
+                range_part = cmd.split("'")[1]
+                start = int(range_part.split(",")[0])
+                selected = "\n".join(state["lines"][start - 1 :])
+                return (0, selected, "")
+            return (0, "", "")
+
+        shell = FakeShell(handler)
+        mon = rejoin.RobloxClientMonitor(shell, "com.roblox.client", "roblox://placeId=1")
+        mon.snapshot_log_baseline()
+
+        self.assertIsNone(mon.check_log_disconnect())
+
+        state["lines"].append("2026-12-08 Disconnected: Error Code: 277")
+        reason = mon.check_log_disconnect()
+        self.assertIsNotNone(reason)
+        self.assertIn("277", reason)
+
+        state["latest"] = "/data/data/com.roblox.client/files/appData/logs/log2.log"
+        state["lines"] = ["2026-12-08 Connection lost while joining"]
+        reason2 = mon.check_log_disconnect()
+        self.assertIsNotNone(reason2)
+        self.assertIn("Connection lost", reason2)
+
+    def test_relaunch_quotes_ampersand_and_retries_without_p(self):
+        calls = []
+
+        def handler(cmd):
+            calls.append(cmd)
+            if "am start -p" in cmd:
+                return (1, "", "Error: Activity not started")
+            return (0, "Starting: Intent ...", "")
+
+        shell = FakeShell(handler)
+        uri = "roblox://placeId=2753915549&linkCode=98765"
+        mon = rejoin.RobloxClientMonitor(
+            shell,
+            "com.roblox.client",
+            uri,
+            relaunch_delay_seconds=0,
+            sleep_fn=lambda _: None,
+        )
+        ok = mon.relaunch("test")
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], "am force-stop com.roblox.client")
+        self.assertIn("KEYCODE_WAKEUP", calls[1])
+        self.assertIn(f"'{uri}'", calls[2])
+        self.assertIn("am start -a android.intent.action.VIEW", calls[3])
+        self.assertNotIn(" -p ", calls[3])
+        self.assertIn(f"'{uri}'", calls[3])
+
+
+class TestAutoRejoinRunner(unittest.TestCase):
+    def _make_runner(self, config_overrides=None):
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg.update(
+            {
+                "place_id": "2753915549",
+                "user_id": 12345,
+                "startup_process_grace_seconds": 15,
+                "join_grace_period_seconds": 75,
+                "presence_check_interval_seconds": 30,
+                "presence_offline_strikes": 2,
+                "relaunch_delay_seconds": 0,
+            }
+        )
+        if config_overrides:
+            cfg.update(config_overrides)
+
+        monitor = MagicMock()
+        monitor.package_name = cfg["package_name"]
+        monitor.relaunch.return_value = True
+        monitor.is_process_running.return_value = True
+        monitor.is_in_foreground.return_value = True
+        monitor.check_log_disconnect.return_value = None
+        monitor.check_screen_freeze.return_value = None
+
+        api = MagicMock()
+        api.get_user_presence.return_value = 2
+
+        runner = rejoin.AutoRejoinRunner(
+            config=cfg,
+            monitor=monitor,
+            api=api,
+            logger=None,
+            sleep_fn=lambda _: None,
+        )
+        return runner, monitor, api
+
+    def test_grace_periods_and_crash_rejoin(self):
+        runner, monitor, api = self._make_runner()
+
+        self.assertIn("Initial launch", runner.check_once(now=100.0))
+        self.assertEqual(monitor.relaunch.call_count, 1)
+
+        monitor.is_process_running.return_value = False
+        self.assertIsNone(runner.check_once(now=110.0))
+
+        reason = runner.check_once(now=116.0)
+        self.assertIsNotNone(reason)
+        self.assertIn("Process", reason)
+        self.assertEqual(monitor.relaunch.call_count, 2)
+
+        monitor.is_process_running.return_value = True
+        api.get_user_presence.return_value = 0
+        self.assertIsNone(runner.check_once(now=160.0))
+        api.get_user_presence.assert_not_called()
+
+    def test_presence_strikes_and_transient_none(self):
+        runner, monitor, api = self._make_runner()
+        runner.check_once(now=0.0)
+
+        api.get_user_presence.return_value = None
+        self.assertIsNone(runner.check_once(now=80.0))
+        self.assertEqual(runner.presence_offline_count, 0)
+
+        api.get_user_presence.return_value = 1
+        self.assertIsNone(runner.check_once(now=115.0))
+        self.assertEqual(runner.presence_offline_count, 1)
+
+        reason = runner.check_once(now=150.0)
+        self.assertIsNotNone(reason)
+        self.assertIn("Presence API", reason)
+        self.assertEqual(monitor.relaunch.call_count, 2)
+
+    def test_scheduled_max_uptime_restart(self):
+        runner, monitor, _ = self._make_runner({"max_uptime_minutes": 10})
+        runner.check_once(now=0.0)
+        self.assertIsNone(runner.check_once(now=599.0))
+        reason = runner.check_once(now=600.0)
+        self.assertIsNotNone(reason)
+        self.assertIn("10", reason)
+        self.assertEqual(monitor.relaunch.call_count, 2)
+
+
+class TestMultiAccountRunner(unittest.TestCase):
+    def test_multi_clone_disables_foreground_and_handles_individual_crash(self):
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg.update(
+            {
+                "check_foreground": True,
+                "startup_process_grace_seconds": 10,
+                "join_grace_period_seconds": 60,
+                "accounts": [
+                    {"package_name": "com.roblox.client", "place_id": "2753915549", "enabled": True, "label": "Main"},
+                    {"package_name": "com.roblox.clien1", "place_id": "2753915549", "enabled": True, "label": "Alt1"},
+                ],
+            }
+        )
+
+        monitors = {}
+
+        def fake_factory(**kwargs):
+            pkg = kwargs["package_name"]
+            mon = MagicMock()
+            mon.package_name = pkg
+            mon.relaunch.return_value = True
+            mon.is_process_running.return_value = True
+            mon.is_in_foreground.return_value = False
+            mon.check_log_disconnect.return_value = None
+            mon.check_screen_freeze.return_value = None
+            monitors[pkg] = mon
+            return mon
+
+        multi = rejoin.MultiAccountRunner(
+            config=cfg,
+            shell=FakeShell(),
+            api=MagicMock(),
+            sleep_fn=lambda _: None,
+            monitor_factory=fake_factory,
+        )
+
+        self.assertEqual(len(multi.entries), 2)
+        self.assertFalse(multi.entries[0]["config"]["check_foreground"])
+        self.assertFalse(multi.entries[1]["config"]["check_foreground"])
+
+        # Initial launch for both
+        res0 = multi.check_once_all(now=0.0)
+        self.assertIn("Initial launch", res0["com.roblox.client"])
+        self.assertIn("Initial launch", res0["com.roblox.clien1"])
+
+        # Crash only on Alt1 at t=20; Main remains healthy
+        monitors["com.roblox.clien1"].is_process_running.return_value = False
+        res1 = multi.check_once_all(now=20.0)
+        self.assertIsNone(res1["com.roblox.client"])
+        self.assertIsNotNone(res1["com.roblox.clien1"])
+        self.assertIn("Process", res1["com.roblox.clien1"])
+
+        dashboard = multi.render_dashboard(now=25.0)
+        self.assertIn("LIVE DASHBOARD", dashboard)
+        self.assertIn("com.roblox.client", dashboard)
+        self.assertIn("com.roblox.clien1", dashboard)
+
+
+if __name__ == "__main__":
+    unittest.main()

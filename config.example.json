@@ -1,0 +1,37 @@
+{
+  "mode": "root",
+  "adb_serial": "",
+  "package_name": "com.roblox.client",
+  "place_id": "2753915549",
+  "private_server_url": "",
+  "username": "",
+  "user_id": 0,
+  "accounts": [
+    {
+      "package_name": "com.roblox.client",
+      "enabled": true,
+      "label": "Main",
+      "place_id": "2753915549",
+      "private_server_url": "",
+      "username": "",
+      "user_id": 0
+    }
+  ],
+  "update_url": "https://raw.githubusercontent.com/LostInSyntaxx/roblox-auto-rejoin/refs/heads/main/rejoin.py",
+  "check_interval_seconds": 10,
+  "presence_check_interval_seconds": 30,
+  "presence_offline_strikes": 2,
+  "join_grace_period_seconds": 75,
+  "startup_process_grace_seconds": 15,
+  "relaunch_delay_seconds": 4,
+  "check_foreground": true,
+  "enable_log_detection": true,
+  "enable_freeze_detection": false,
+  "freeze_timeout_seconds": 180,
+  "max_uptime_minutes": 0,
+  "anti_afk_interval_seconds": 0,
+  "anti_afk_tap_x": 500,
+  "anti_afk_tap_y": 500,
+  "discord_webhook_url": "",
+  "log_file": "rejoin.log"
+}
