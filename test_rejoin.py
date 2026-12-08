@@ -713,6 +713,60 @@ class TestVSPhoneFeatures(unittest.TestCase):
         bar = rejoin.Ui.progress_bar(50, bars=10, use_ansi=False)
         self.assertEqual(bar, "█████░░░░░")
 
+    def test_proactive_low_ram_auto_restart_after_strikes(self):
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg.update(
+            {
+                "low_ram_threshold_mb": 300,
+                "low_ram_auto_restart": True,
+                "low_ram_restart_strikes": 3,
+                "max_uptime_minutes": 0,
+                "join_grace_period_seconds": 60,
+                "startup_process_grace_seconds": 10,
+                "relaunch_delay_seconds": 0,
+                "enable_network_check": False,
+            }
+        )
+        monitor = MagicMock()
+        monitor.package_name = "com.roblox.client"
+        monitor.shell = FakeShell(
+            lambda cmd: (0, "MemTotal: 4194304 kB\nMemAvailable: 204800 kB\n", "")
+            if "meminfo" in cmd
+            else (0, "", "")
+        )
+        monitor.relaunch.return_value = True
+        monitor.is_process_running.return_value = True
+        monitor.is_in_foreground.return_value = True
+        monitor.check_log_disconnect.return_value = None
+
+        api = MagicMock()
+        runner = rejoin.AutoRejoinRunner(cfg, monitor, api, sleep_fn=lambda _: None)
+
+        # Initial launch at t=0
+        self.assertEqual(runner.check_once(now=0.0), "Initial launch")
+
+        # Low RAM strike 1 & 2 -> no restart yet
+        low_ram = {"total_mb": 4096, "available_mb": 200, "used_mb": 3896, "used_percent": 95}
+        ok_ram = {"total_mb": 4096, "available_mb": 1200, "used_mb": 2896, "used_percent": 71}
+        self.assertIsNone(runner.check_once(now=70.0, ram_info=low_ram))
+        self.assertEqual(runner.low_ram_strikes, 1)
+        self.assertIsNone(runner.check_once(now=85.0, ram_info=low_ram))
+        self.assertEqual(runner.low_ram_strikes, 2)
+
+        # Recovery resets strikes
+        self.assertIsNone(runner.check_once(now=100.0, ram_info=ok_ram))
+        self.assertEqual(runner.low_ram_strikes, 0)
+
+        # 3 consecutive low RAM strikes -> triggers auto-restart + cache clear + trim
+        self.assertIsNone(runner.check_once(now=115.0, ram_info=low_ram))
+        self.assertIsNone(runner.check_once(now=130.0, ram_info=low_ram))
+        reason = runner.check_once(now=145.0, ram_info=low_ram)
+        self.assertIsNotNone(reason)
+        self.assertIn("Low RAM auto-restart", reason)
+        self.assertEqual(runner.low_ram_strikes, 0)
+        self.assertTrue(monitor.relaunch.call_args.kwargs.get("clear_cache"))
+        self.assertTrue(monitor.relaunch.call_args.kwargs.get("trim_memory"))
+
 
 if __name__ == "__main__":
     unittest.main()

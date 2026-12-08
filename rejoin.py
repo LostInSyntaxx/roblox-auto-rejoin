@@ -59,7 +59,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "user_id": 0,
     "accounts": [],
     "update_url": "https://raw.githubusercontent.com/LostInSyntaxx/roblox-auto-rejoin/refs/heads/main/rejoin.py",
-    "check_interval_seconds": 10,
+    "check_interval_seconds": 15,
     "presence_check_interval_seconds": 30,
     "presence_offline_strikes": 2,
     "join_grace_period_seconds": 75,
@@ -69,7 +69,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_log_detection": True,
     "enable_freeze_detection": False,
     "freeze_timeout_seconds": 180,
-    "max_uptime_minutes": 0,
+    "max_uptime_minutes": 180,
     "anti_afk_interval_seconds": 0,
     "anti_afk_tap_x": 500,
     "anti_afk_tap_y": 500,
@@ -78,6 +78,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "discord_heartbeat_minutes": 60,
     "clear_cache_every_rejoins": 3,
     "low_ram_threshold_mb": 300,
+    "low_ram_auto_restart": True,
+    "low_ram_restart_strikes": 3,
     "enable_network_check": True,
     "network_retry_backoff_seconds": 15,
     "log_file": "rejoin.log",
@@ -653,8 +655,24 @@ def parse_meminfo(raw: str) -> Optional[Dict[str, int]]:
     }
 
 
+def _can_use_local_android_fs(shell: Any) -> bool:
+    """True when running directly as root on Android (zero-subprocess /proc & log I/O)."""
+    return (
+        isinstance(shell, ShellRunner)
+        and shell.mode == "root"
+        and shell.is_root_fn()
+        and os.path.exists("/proc/meminfo")
+    )
+
+
 def get_device_ram_info(shell: Any) -> Optional[Dict[str, int]]:
     """Read Android device RAM statistics via /proc/meminfo."""
+    if _can_use_local_android_fs(shell):
+        try:
+            raw = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+            return parse_meminfo(raw)
+        except OSError:
+            pass
     if shell is None or not hasattr(shell, "run"):
         return None
     res = shell.run("cat /proc/meminfo")
@@ -955,6 +973,8 @@ class RobloxClientMonitor:
 
         self._last_log_file: Optional[str] = None
         self._last_log_lines: int = 0
+        self._last_log_offset: int = 0
+        self._cached_pid: Optional[int] = None
         self._last_screen_hash: Optional[str] = None
         self._last_screen_change_at: Optional[float] = None
         self.last_launch_error: str = ""
@@ -971,11 +991,57 @@ class RobloxClientMonitor:
             f"/storage/emulated/0/Android/data/{pkg}/files/appData/logs",
         ]
 
+    def _find_pids_local(self) -> List[int]:
+        """Find matching Android PIDs directly via /proc without spawning a subprocess."""
+        target = self.package_name.encode("utf-8")
+        if self._cached_pid is not None:
+            try:
+                raw = Path(f"/proc/{self._cached_pid}/cmdline").read_bytes()
+                if raw.split(b"\x00", 1)[0] == target:
+                    return [self._cached_pid]
+            except OSError:
+                self._cached_pid = None
+
+        pids: List[int] = []
+        try:
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        raw = Path(entry.path, "cmdline").read_bytes()
+                        if raw.split(b"\x00", 1)[0] == target:
+                            pids.append(int(entry.name))
+                    except OSError:
+                        continue
+        except OSError:
+            return []
+
+        if pids:
+            self._cached_pid = pids[0]
+        return pids
+
+    def _is_foreground_via_proc(self) -> Optional[bool]:
+        """Fast foreground check via /proc/<pid>/oom_score_adj (avoids heavy dumpsys)."""
+        pids = self._find_pids_local()
+        if not pids:
+            return None
+        for pid in pids:
+            try:
+                adj_txt = Path(f"/proc/{pid}/oom_score_adj").read_text(encoding="ascii").strip()
+                if adj_txt == "0":
+                    return True
+            except OSError:
+                continue
+        return None
+
     def is_package_installed(self) -> bool:
         rc, out, _ = self.shell.run(f"pm path {shlex.quote(self.package_name)}")
         return rc == 0 and "package:" in out
 
     def is_process_running(self) -> bool:
+        if _can_use_local_android_fs(self.shell):
+            return len(self._find_pids_local()) > 0
         rc, out, _ = self.shell.run(f"pidof {shlex.quote(self.package_name)}")
         if rc != 0 or not out:
             return False
@@ -986,7 +1052,14 @@ class RobloxClientMonitor:
         return f"{pkg}/" in line or f"{pkg} " in line or line.rstrip().endswith(pkg)
 
     def is_in_foreground(self) -> bool:
-        _, act_out, _ = self.shell.run("dumpsys activity activities")
+        if _can_use_local_android_fs(self.shell):
+            fast_fg = self._is_foreground_via_proc()
+            if fast_fg is True:
+                return True
+
+        _, act_out, _ = self.shell.run(
+            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity|ResumedActivity'"
+        )
         matched_lines: List[str] = []
 
         if act_out:
@@ -997,7 +1070,9 @@ class RobloxClientMonitor:
                     break
 
         if not matched_lines:
-            _, win_out, _ = self.shell.run("dumpsys window")
+            _, win_out, _ = self.shell.run(
+                "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"
+            )
             if win_out:
                 for key in ("mCurrentFocus", "mFocusedApp"):
                     lines = [ln for ln in win_out.splitlines() if key in ln and "null" not in ln.lower()]
@@ -1013,7 +1088,31 @@ class RobloxClientMonitor:
 
         return any(self._matches_package_line(line) for line in matched_lines)
 
+    def _find_latest_log_file_local(self) -> Optional[str]:
+        for directory in self._log_dirs():
+            try:
+                newest_path: Optional[str] = None
+                newest_mtime = -1.0
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if not entry.name.endswith(".log"):
+                            continue
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            continue
+                        if mtime > newest_mtime:
+                            newest_mtime = mtime
+                            newest_path = entry.path
+                if newest_path:
+                    return newest_path
+            except OSError:
+                continue
+        return None
+
     def _find_latest_log_file(self) -> Optional[str]:
+        if _can_use_local_android_fs(self.shell):
+            return self._find_latest_log_file_local()
         quoted_dirs = " ".join(shlex.quote(d) for d in self._log_dirs())
         cmd = (
             f"for d in {quoted_dirs}; do "
@@ -1037,6 +1136,19 @@ class RobloxClientMonitor:
         return 0
 
     def snapshot_log_baseline(self) -> None:
+        if _can_use_local_android_fs(self.shell):
+            latest = self._find_latest_log_file_local()
+            if latest:
+                self._last_log_file = latest
+                try:
+                    self._last_log_offset = os.path.getsize(latest)
+                except OSError:
+                    self._last_log_offset = 0
+            else:
+                self._last_log_file = None
+                self._last_log_offset = 0
+            return
+
         latest = self._find_latest_log_file()
         if latest:
             self._last_log_file = latest
@@ -1045,7 +1157,50 @@ class RobloxClientMonitor:
             self._last_log_file = None
             self._last_log_lines = 0
 
+    def _check_log_disconnect_local(self) -> Optional[str]:
+        """O(delta) byte-offset log reader for Android root (0 subprocesses, fast on 10h+ logs)."""
+        latest = self._find_latest_log_file_local()
+        if not latest:
+            return None
+        try:
+            size = os.path.getsize(latest)
+        except OSError:
+            return None
+        if size <= 0:
+            return None
+
+        if latest != self._last_log_file:
+            start_offset = max(0, size - 262_144)
+        elif size <= self._last_log_offset:
+            self._last_log_offset = size
+            return None
+        else:
+            start_offset = max(self._last_log_offset, size - 262_144)
+
+        try:
+            with open(latest, "rb") as fh:
+                fh.seek(start_offset)
+                chunk = fh.read(size - start_offset)
+        except OSError:
+            return None
+
+        self._last_log_file = latest
+        self._last_log_offset = size
+        if not chunk:
+            return None
+
+        text = chunk.decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            for label, pattern in DISCONNECT_LOG_PATTERNS:
+                match = pattern.search(line)
+                if match:
+                    return f"Log disconnect ({label}: {match.group(0)})"
+        return None
+
     def check_log_disconnect(self) -> Optional[str]:
+        if _can_use_local_android_fs(self.shell):
+            return self._check_log_disconnect_local()
+
         latest = self._find_latest_log_file()
         if not latest:
             return None
@@ -1118,18 +1273,27 @@ class RobloxClientMonitor:
         ]
 
     def clear_cache(self, trim_memory: bool = False) -> bool:
-        """Clear Roblox cache directories without touching login/session data."""
-        quoted = " ".join(shlex.quote(d) for d in self._cache_dirs())
+        """Clear Roblox cache & old log files without touching login/session data."""
+        quoted_cache = " ".join(shlex.quote(d) for d in self._cache_dirs())
+        quoted_logs = " ".join(shlex.quote(d) for d in self._log_dirs())
         cmd = (
-            f"for d in {quoted}; do "
+            f"for d in {quoted_cache}; do "
             'if [ -d "$d" ]; then rm -rf "$d"/* 2>/dev/null || true; fi; '
+            "done; "
+            f"for d in {quoted_logs}; do "
+            'if [ -d "$d" ]; then rm -f "$d"/*.log 2>/dev/null || true; fi; '
             "done"
         )
         rc, _, _ = self.shell.run(cmd)
         if trim_memory:
-            self.shell.run("am kill-all 2>/dev/null || true")
+            self.shell.run(
+                "am kill-all 2>/dev/null || true; "
+                "pm trim-caches 512M 2>/dev/null || true; "
+                "sync 2>/dev/null || true; "
+                "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"
+            )
         self._log(
-            "Cleared Roblox cache" + (" + trimmed background RAM" if trim_memory else "")
+            "Cleared Roblox cache & old logs" + (" + trimmed RAM" if trim_memory else "")
         )
         return rc == 0
 
@@ -1144,6 +1308,7 @@ class RobloxClientMonitor:
         comp_q = shlex.quote(f"{self.package_name}/com.roblox.client.ActivityProtocolLaunch")
 
         self._log(f"Restarting Roblox ({reason})...")
+        self._cached_pid = None
         self.shell.run(f"am force-stop {pkg_q}")
 
         if clear_cache:
@@ -1215,6 +1380,7 @@ class AutoRejoinRunner:
         self.last_presence: Optional[int] = None
         self.rejoin_count: int = 0
         self.cache_clear_count: int = 0
+        self.low_ram_strikes: int = 0
         self.network_ok: bool = True
         self.next_network_retry_at: float = 0.0
         self.network_backoff_step: int = 0
@@ -1292,6 +1458,7 @@ class AutoRejoinRunner:
         self.presence_offline_count = 0
         self.last_presence = None
         self.rejoin_count = next_count
+        self.low_ram_strikes = 0
         self.pending_rejoin_reason = None
         self.last_status_note = ""
         self.monitor.reset_freeze_timer(ts)
@@ -1364,7 +1531,11 @@ class AutoRejoinRunner:
         self.trigger_rejoin(reason, now=ts)
         return reason
 
-    def check_once(self, now: Optional[float] = None) -> Optional[str]:
+    def check_once(
+        self,
+        now: Optional[float] = None,
+        ram_info: Optional[Dict[str, int]] = None,
+    ) -> Optional[str]:
         ts = self.clock_fn() if now is None else now
 
         if self.pending_rejoin_reason is not None:
@@ -1405,6 +1576,31 @@ class AutoRejoinRunner:
             log_reason = self.monitor.check_log_disconnect()
             if log_reason:
                 return self._trigger_if_online(log_reason, ts)
+
+        low_ram_mb = int(self.config.get("low_ram_threshold_mb", 0) or 0)
+        low_ram_strikes_max = max(1, int(self.config.get("low_ram_restart_strikes", 3) or 3))
+        if low_ram_mb > 0 and self.config.get("low_ram_auto_restart", True):
+            cur_ram = (
+                ram_info
+                if ram_info is not None
+                else get_device_ram_info(getattr(self.monitor, "shell", None))
+            )
+            if cur_ram is not None:
+                if cur_ram["available_mb"] < low_ram_mb:
+                    self.low_ram_strikes += 1
+                    self._log(
+                        f"[{self.monitor.package_name}] Low RAM detected "
+                        f"({cur_ram['available_mb']}MB < {low_ram_mb}MB, "
+                        f"strike {self.low_ram_strikes}/{low_ram_strikes_max})",
+                        level="WARN",
+                    )
+                    if self.low_ram_strikes >= low_ram_strikes_max:
+                        reason = (
+                            f"Low RAM auto-restart ({cur_ram['available_mb']}MB < {low_ram_mb}MB)"
+                        )
+                        return self._trigger_if_online(reason, ts)
+                else:
+                    self.low_ram_strikes = 0
 
         user_id = int(self.config.get("user_id", 0) or 0)
         presence_interval = float(self.config.get("presence_check_interval_seconds", 30))
@@ -1640,7 +1836,7 @@ class MultiAccountRunner:
         for entry in self.entries:
             pkg = entry["account"]["package_name"]
             runner: AutoRejoinRunner = entry["runner"]
-            reason = runner.check_once(now=ts)
+            reason = runner.check_once(now=ts, ram_info=self.last_ram_info)
             if reason:
                 entry["last_event"] = reason
             elif runner.last_status_note:
@@ -1777,11 +1973,16 @@ class MultiAccountRunner:
                 pass
 
         try:
+            first_draw = True
             while not stop_requested:
                 self.check_once_all()
                 if sys.stdout.isatty():
-                    print("\033[2J\033[H", end="")
-                print(self.render_dashboard(), flush=True)
+                    if first_draw:
+                        print("\033[2J\033[H", end="")
+                        first_draw = False
+                    else:
+                        print("\033[H", end="")
+                print(self.render_dashboard(), end="\033[J\n" if sys.stdout.isatty() else "\n", flush=True)
                 slept = 0.0
                 while not stop_requested and slept < interval:
                     step = min(0.5, interval - slept)
@@ -2264,7 +2465,8 @@ class ManagerTUI:
         for key, label in (
             ("check_foreground", "Check foreground app (y/n)"),
             ("enable_log_detection", "Check Roblox log errors (y/n)"),
-            ("enable_freeze_detection", "Check screen freeze via screencap (y/n)"),
+            ("enable_freeze_detection", "Check screen freeze via screencap [heavy CPU on VSPhone] (y/n)"),
+            ("low_ram_auto_restart", "Auto-restart Roblox when RAM stays low (y/n)"),
             ("enable_network_check", "Check internet before rejoin (y/n)"),
         ):
             cur = "y" if self.cfg.get(key, False) else "n"
