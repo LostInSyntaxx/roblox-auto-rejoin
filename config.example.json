@@ -33,5 +33,13 @@
   "anti_afk_tap_x": 500,
   "anti_afk_tap_y": 500,
   "discord_webhook_url": "",
-  "log_file": "rejoin.log"
+  "discord_attach_screenshot": true,
+  "discord_heartbeat_minutes": 60,
+  "clear_cache_every_rejoins": 3,
+  "low_ram_threshold_mb": 300,
+  "enable_network_check": true,
+  "network_retry_backoff_seconds": 15,
+  "log_file": "rejoin.log",
+  "max_log_size_kb": 1024,
+  "max_log_backups": 2
 }

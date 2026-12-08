@@ -43,11 +43,11 @@ su -c "export PATH=$PATH:/data/data/com.termux/files/usr/bin && export TERM=xter
 
 ## เมนูภายใน Manager (`python ./rejoin.py`)
 
-- **[1] เริ่ม Auto Rejoin (Live Dashboard)** — แสดงสถานะทุกจอแบบเรียลไทม์ (แพ็กเกจ, Presence, Uptime, จำนวนครั้งที่ Rejoin, เหตุการณ์ล่าสุด) พร้อม `termux-wake-lock`
+- **[1] เริ่ม Auto Rejoin (Live Dashboard)** — แสดงสถานะทุกจอแบบเรียลไทม์ (แพ็กเกจ, Presence, Uptime, จำนวนครั้งที่ Rejoin, RAM คงเหลือ, สถานะเน็ต, เหตุการณ์ล่าสุด) พร้อม `termux-wake-lock`
 - **[2] สแกนหาแอป Roblox / แอปโคลน** — รัน `pm list packages` หาแอป Roblox และแอปโคลนทั้งหมดในเครื่องอัตโนมัติ เลือกเปิด/ปิดทีละจอได้
 - **[3] ตั้งค่าแมพ / ลิงก์เซิร์ฟวี** — มีแมพยอดนิยมให้เลือกหรือใส่ `Place ID` / `Private Server URL` (`/games/...?privateServerLinkCode=...` หรือ `/share?code=...&type=Server`)
-- **[4] ตั้งค่า Username & Discord Webhook** — เช็กสถานะ `InGame` ผ่าน Roblox Presence API โดย**ไม่ต้องใช้รหัสผ่านหรือ `.ROBLOSECURITY` Cookie**
-- **[5] ตั้งค่าระบบเสริม** — ปรับ Check Interval, Grace Period, Foreground Check, Log Error Check, Screen Freeze (`screencap`), Scheduled Restart, Anti-AFK Tap
+- **[4] ตั้งค่า Username & Discord Webhook** — เช็กสถานะ `InGame` ผ่าน Roblox Presence API โดย**ไม่ต้องใช้รหัสผ่านหรือ `.ROBLOSECURITY` Cookie**, แจ้งเตือน Discord แบบ **Embed + แนบภาพหน้าจอ (`screencap`)**, ส่งรายงาน **Heartbeat** อัตโนมัติทุก X นาที พร้อมปุ่มทดสอบส่ง Webhook
+- **[5] ตั้งค่าระบบเสริม (ตรวจจับ / แคช / เน็ต)** — ปรับ Check Interval, Grace Period, Foreground Check, Log Error Check, Screen Freeze (`screencap`), Scheduled Restart, Anti-AFK Tap, **Auto-Clear Cache + Low RAM Trim**, **เช็กอินเทอร์เน็ตก่อน Rejoin (Backoff)** และ **Log Rotation** จำกัดขนาดไฟล์ log อัตโนมัติ
 - **[6] ตรวจสอบความพร้อม & ทดสอบเปิดเกม**
 - **[7] อัปเดตสคริปต์จาก GitHub**
 - **[8] ตั้งค่าโหมด Root / ADB** — สลับระหว่างโหมด `root` และ `adb` (สำหรับ Emulator / VSPhone / มือถือไม่รูท), สแกนพอร์ต ADB อัตโนมัติ, `adb connect`, และจับคู่ Wireless Debugging (`adb pair`)

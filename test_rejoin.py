@@ -1,17 +1,24 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import rejoin
 
 
 class FakeShell:
-    def __init__(self, handler=None):
+    def __init__(self, handler=None, bytes_handler=None):
         self.commands = []
         self.handler = handler or (lambda cmd: (0, "", ""))
+        self.bytes_handler = bytes_handler or (lambda cmd: (1, b"", ""))
 
     def run(self, cmd, timeout=None):
         self.commands.append(cmd)
         return self.handler(cmd)
+
+    def run_bytes(self, cmd, timeout=None):
+        self.commands.append(cmd)
+        return self.bytes_handler(cmd)
 
     def check_access(self):
         return True, "uid=0(root)"
@@ -450,6 +457,261 @@ class TestMultiAccountRunner(unittest.TestCase):
         self.assertIn("LIVE DASHBOARD", dashboard)
         self.assertIn("com.roblox.client", dashboard)
         self.assertIn("com.roblox.clien1", dashboard)
+
+
+class TestVSPhoneFeatures(unittest.TestCase):
+    def test_parse_meminfo_and_ram_dashboard_display(self):
+        modern = "\n".join(
+            [
+                "MemTotal:        4194304 kB",
+                "MemFree:          524288 kB",
+                "MemAvailable:    1572864 kB",
+            ]
+        )
+        info = rejoin.parse_meminfo(modern)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["total_mb"], 4096)
+        self.assertEqual(info["available_mb"], 1536)
+        self.assertEqual(info["used_mb"], 2560)
+        self.assertEqual(info["used_percent"], 62)
+
+        legacy = "\n".join(
+            [
+                "MemTotal:        2097152 kB",
+                "MemFree:          262144 kB",
+                "Buffers:          131072 kB",
+                "Cached:           131072 kB",
+            ]
+        )
+        info_legacy = rejoin.parse_meminfo(legacy)
+        self.assertIsNotNone(info_legacy)
+        self.assertEqual(info_legacy["total_mb"], 2048)
+        self.assertEqual(info_legacy["available_mb"], 512)
+
+        shell = FakeShell(lambda cmd: (0, modern, "") if "meminfo" in cmd else (0, "", ""))
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg["accounts"] = [{"package_name": "com.roblox.client", "place_id": "123", "enabled": True}]
+        multi = rejoin.MultiAccountRunner(
+            config=cfg,
+            shell=shell,
+            api=MagicMock(),
+            sleep_fn=lambda _: None,
+        )
+        dash = multi.render_dashboard(now=10.0)
+        self.assertIn("1536/4096 MB free", dash)
+        self.assertIn("Net:", dash)
+
+    def test_auto_clear_cache_periodic_and_low_ram(self):
+        mem_low = "MemTotal: 4194304 kB\nMemAvailable: 204800 kB\n"
+        mem_ok = "MemTotal: 4194304 kB\nMemAvailable: 2097152 kB\n"
+        state = {"mem": mem_ok}
+
+        def handler(cmd):
+            if "meminfo" in cmd:
+                return (0, state["mem"], "")
+            return (0, "Starting: Intent ...", "")
+
+        shell = FakeShell(handler)
+        mon = rejoin.RobloxClientMonitor(
+            shell=shell,
+            package_name="com.roblox.client",
+            launch_uri="roblox://placeId=123",
+            relaunch_delay_seconds=0,
+            sleep_fn=lambda _: None,
+        )
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg.update(
+            {
+                "clear_cache_every_rejoins": 2,
+                "low_ram_threshold_mb": 300,
+                "discord_webhook_url": "",
+            }
+        )
+        api = MagicMock()
+        runner = rejoin.AutoRejoinRunner(cfg, mon, api, sleep_fn=lambda _: None)
+
+        # Rejoin #1: RAM OK, 1 % 2 != 0 -> no cache clear
+        runner.trigger_rejoin("Initial launch", now=0.0)
+        self.assertEqual(runner.cache_clear_count, 0)
+        self.assertFalse(any("/cache" in c for c in shell.commands))
+
+        # Rejoin #2: 2 % 2 == 0 -> periodic cache clear (no am kill-all since RAM OK)
+        shell.commands.clear()
+        runner.trigger_rejoin("Crash", now=100.0)
+        self.assertEqual(runner.cache_clear_count, 1)
+        self.assertTrue(any("/data/data/com.roblox.client/cache" in c for c in shell.commands))
+        self.assertFalse(any("am kill-all" in c for c in shell.commands))
+
+        # Rejoin #3: RAM low (200 MB < 300 MB) -> cache clear + am kill-all
+        shell.commands.clear()
+        state["mem"] = mem_low
+        runner.trigger_rejoin("Crash", now=200.0)
+        self.assertEqual(runner.cache_clear_count, 2)
+        self.assertTrue(any("/data/data/com.roblox.client/cache" in c for c in shell.commands))
+        self.assertTrue(any("am kill-all" in c for c in shell.commands))
+
+    def test_discord_embed_screenshot_and_heartbeat(self):
+        fake_png = rejoin.PNG_MAGIC + b"IHDRFAKEPNGDATA"
+        shell = FakeShell(
+            handler=lambda cmd: (0, "MemTotal: 4194304 kB\nMemAvailable: 2097152 kB\n", "")
+            if "meminfo" in cmd
+            else (0, "Starting: Intent ...", ""),
+            bytes_handler=lambda cmd: (0, fake_png, "") if "screencap" in cmd else (1, b"", ""),
+        )
+
+        captured = rejoin.capture_screenshot(shell)
+        self.assertEqual(captured, fake_png)
+
+        body, content_type = rejoin._encode_multipart_form_data(
+            payload_json={"embeds": [{"title": "Test"}]},
+            file_field="files[0]",
+            filename="screenshot.png",
+            file_bytes=fake_png,
+        )
+        self.assertIn("multipart/form-data; boundary=", content_type)
+        self.assertIn(b'name="payload_json"', body)
+        self.assertIn(b'filename="screenshot.png"', body)
+        self.assertIn(fake_png, body)
+
+        # Trigger rejoin with webhook + screenshot attached
+        api = MagicMock()
+        api.check_internet.return_value = True
+        api.send_discord_webhook.return_value = True
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg.update(
+            {
+                "discord_webhook_url": "https://discord.com/api/webhooks/1/tok",
+                "discord_attach_screenshot": True,
+                "discord_heartbeat_minutes": 30,
+                "relaunch_delay_seconds": 0,
+                "accounts": [
+                    {
+                        "package_name": "com.roblox.client",
+                        "place_id": "2753915549",
+                        "enabled": True,
+                        "label": "VSPhone-1",
+                    }
+                ],
+            }
+        )
+        multi = rejoin.MultiAccountRunner(
+            config=cfg,
+            shell=shell,
+            api=api,
+            sleep_fn=lambda _: None,
+        )
+        # Initial launch at t=0 sets heartbeat baseline without sending heartbeat yet
+        multi.check_once_all(now=0.0)
+        self.assertEqual(api.send_discord_webhook.call_count, 1)
+        kwargs0 = api.send_discord_webhook.call_args.kwargs
+        self.assertIn("embed", kwargs0)
+        self.assertIsNone(kwargs0["image_bytes"])  # Initial launch skips screenshot
+
+        # Disconnect rejoin sends embed + screenshot captured before force-stop
+        multi.entries[0]["runner"].trigger_rejoin("Log disconnect (Error Code: 277)", now=100.0)
+        kwargs1 = api.send_discord_webhook.call_args.kwargs
+        self.assertEqual(kwargs1["image_bytes"], fake_png)
+        self.assertIn("Roblox Auto Rejoin Triggered", kwargs1["embed"]["title"])
+
+        # Heartbeat at t=1800s (30 min) sends summary embed + screenshot
+        sent_before = api.send_discord_webhook.call_count
+        self.assertFalse(multi.maybe_send_heartbeat(now=1799.0))
+        self.assertTrue(multi.maybe_send_heartbeat(now=1800.0))
+        self.assertEqual(api.send_discord_webhook.call_count, sent_before + 1)
+        hb_kwargs = api.send_discord_webhook.call_args.kwargs
+        self.assertIn("Heartbeat Report", hb_kwargs["embed"]["title"])
+        self.assertEqual(hb_kwargs["image_bytes"], fake_png)
+
+    def test_network_check_delays_rejoin_with_backoff_until_online(self):
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg.update(
+            {
+                "enable_network_check": True,
+                "network_retry_backoff_seconds": 15,
+                "startup_process_grace_seconds": 10,
+                "relaunch_delay_seconds": 0,
+            }
+        )
+        monitor = MagicMock()
+        monitor.package_name = "com.roblox.client"
+        monitor.shell = FakeShell()
+        monitor.relaunch.return_value = True
+        monitor.is_process_running.return_value = False
+
+        api = MagicMock()
+        api.check_internet.return_value = False
+
+        runner = rejoin.AutoRejoinRunner(cfg, monitor, api, sleep_fn=lambda _: None)
+
+        # Offline at t=0: should NOT launch, backoff=15s
+        self.assertIsNone(runner.check_once(now=0.0))
+        self.assertEqual(monitor.relaunch.call_count, 0)
+        self.assertFalse(runner.network_ok)
+        self.assertEqual(api.check_internet.call_count, 1)
+
+        # Still inside backoff window at t=10: should NOT even call check_internet again
+        self.assertIsNone(runner.check_once(now=10.0))
+        self.assertEqual(api.check_internet.call_count, 1)
+
+        # Backoff expired at t=15, still offline -> backoff doubles to 30s (next=45)
+        self.assertIsNone(runner.check_once(now=15.0))
+        self.assertEqual(api.check_internet.call_count, 2)
+        self.assertEqual(runner.next_network_retry_at, 45.0)
+
+        # Internet returns at t=45 -> launches immediately and resets backoff
+        api.check_internet.return_value = True
+        reason = runner.check_once(now=45.0)
+        self.assertEqual(reason, "Initial launch")
+        self.assertTrue(runner.network_ok)
+        self.assertEqual(runner.network_backoff_step, 0)
+        self.assertIsNone(runner.pending_rejoin_reason)
+        self.assertEqual(monitor.relaunch.call_count, 1)
+
+        # Log disconnect occurs while offline -> reason is preserved until online
+        monitor.is_process_running.return_value = True
+        monitor.is_in_foreground.return_value = True
+        monitor.check_log_disconnect.side_effect = ["Log disconnect (Error Code: 277)", None]
+        api.check_internet.return_value = False
+        self.assertIsNone(runner.check_once(now=200.0))
+        self.assertEqual(runner.pending_rejoin_reason, "Log disconnect (Error Code: 277)")
+        self.assertEqual(monitor.relaunch.call_count, 1)
+
+        api.check_internet.return_value = True
+        reason2 = runner.check_once(now=220.0)
+        self.assertEqual(reason2, "Log disconnect (Error Code: 277)")
+        self.assertEqual(monitor.relaunch.call_count, 2)
+
+    def test_logger_rotates_files_when_exceeding_max_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "rejoin.log"
+            logger = rejoin.Logger(
+                log_path,
+                echo_stdout=False,
+                max_bytes=80,
+                backup_count=2,
+            )
+            for idx in range(10):
+                logger.log(f"event number {idx} " + ("x" * 40))
+
+            self.assertTrue(log_path.exists())
+            self.assertTrue(Path(f"{log_path}.1").exists())
+            self.assertTrue(Path(f"{log_path}.2").exists())
+            self.assertFalse(Path(f"{log_path}.3").exists())
+
+    def test_ui_box_alignment_and_progress_bar(self):
+        w = 50
+        lines = [
+            rejoin.Ui.top(w, title="● LIVE DASHBOARD"),
+            rejoin.Ui.row(f"{rejoin.Ansi.GREEN}Hello{rejoin.Ansi.RESET} world", width=w),
+            rejoin.Ui.kv_row("Target", "https://www.roblox.com/games/1234567890/very-long-name-here", width=w),
+            rejoin.Ui.sep(w, title="STATUS"),
+            rejoin.Ui.bottom(w),
+        ]
+        for line in lines:
+            self.assertEqual(rejoin.Ui.visible_len(line), w)
+
+        bar = rejoin.Ui.progress_bar(50, bars=10, use_ansi=False)
+        self.assertEqual(bar, "█████░░░░░")
 
 
 if __name__ == "__main__":

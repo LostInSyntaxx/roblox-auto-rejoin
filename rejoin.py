@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -74,7 +74,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "anti_afk_tap_x": 500,
     "anti_afk_tap_y": 500,
     "discord_webhook_url": "",
+    "discord_attach_screenshot": True,
+    "discord_heartbeat_minutes": 60,
+    "clear_cache_every_rejoins": 3,
+    "low_ram_threshold_mb": 300,
+    "enable_network_check": True,
+    "network_retry_backoff_seconds": 15,
     "log_file": "rejoin.log",
+    "max_log_size_kb": 1024,
+    "max_log_backups": 2,
 }
 
 DISCONNECT_LOG_PATTERNS: List[Tuple[str, re.Pattern]] = [
@@ -114,8 +122,155 @@ class Ansi:
     GREEN = "\033[92m"
     YELLOW = "\033[93m"
     BLUE = "\033[94m"
+    MAGENTA = "\033[95m"
     CYAN = "\033[96m"
     WHITE = "\033[97m"
+    GRAY = "\033[90m"
+
+
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+class Ui:
+    """Rounded Unicode box-drawing & progress-bar renderer for Termux TUI."""
+
+    DEFAULT_WIDTH = 52
+    MIN_WIDTH = 46
+    MAX_WIDTH = 64
+
+    @classmethod
+    def width(cls) -> int:
+        try:
+            cols = shutil.get_terminal_size((cls.DEFAULT_WIDTH, 24)).columns
+            return max(cls.MIN_WIDTH, min(cls.MAX_WIDTH, cols - 2))
+        except OSError:
+            return cls.DEFAULT_WIDTH
+
+    @staticmethod
+    def strip_ansi(text: str) -> str:
+        return _ANSI_RE.sub("", text)
+
+    @classmethod
+    def visible_len(cls, text: str) -> int:
+        return len(cls.strip_ansi(text))
+
+    @classmethod
+    def truncate(cls, text: str, max_len: int) -> str:
+        if max_len <= 0:
+            return ""
+        if cls.visible_len(text) <= max_len:
+            return text
+        plain = cls.strip_ansi(text)
+        if max_len <= 1:
+            return plain[:max_len]
+        return plain[: max_len - 1] + "…"
+
+    @classmethod
+    def top(cls, width: Optional[int] = None, title: str = "", color: str = Ansi.CYAN) -> str:
+        w = cls.width() if width is None else width
+        inner = w - 2
+        if not title:
+            return f"{color}╭{'─' * inner}╮{Ansi.RESET}"
+        label = f" {title} "
+        vis = cls.visible_len(label)
+        if vis >= inner - 2:
+            label = f" {cls.truncate(title, max(1, inner - 4))} "
+            vis = cls.visible_len(label)
+        left = 2
+        right = max(0, inner - left - vis)
+        return (
+            f"{color}╭{'─' * left}{Ansi.RESET}"
+            f"{Ansi.BOLD}{Ansi.WHITE}{label}{Ansi.RESET}"
+            f"{color}{'─' * right}╮{Ansi.RESET}"
+        )
+
+    @classmethod
+    def sep(cls, width: Optional[int] = None, title: str = "", color: str = Ansi.GRAY) -> str:
+        w = cls.width() if width is None else width
+        inner = w - 2
+        if not title:
+            return f"{color}├{'─' * inner}┤{Ansi.RESET}"
+        label = f" {title} "
+        vis = cls.visible_len(label)
+        left = 2
+        right = max(0, inner - left - vis)
+        return (
+            f"{color}├{'─' * left}{Ansi.RESET}"
+            f"{Ansi.BOLD}{Ansi.CYAN}{label}{Ansi.RESET}"
+            f"{color}{'─' * right}┤{Ansi.RESET}"
+        )
+
+    @classmethod
+    def bottom(cls, width: Optional[int] = None, color: str = Ansi.CYAN) -> str:
+        w = cls.width() if width is None else width
+        return f"{color}╰{'─' * (w - 2)}╯{Ansi.RESET}"
+
+    @classmethod
+    def row(
+        cls,
+        content: str = "",
+        width: Optional[int] = None,
+        border_color: str = Ansi.CYAN,
+        align: str = "left",
+    ) -> str:
+        w = cls.width() if width is None else width
+        inner = w - 4  # 1 space padding on each side inside borders
+        vis = cls.visible_len(content)
+        if vis > inner:
+            content = cls.truncate(content, inner)
+            vis = cls.visible_len(content)
+        pad = max(0, inner - vis)
+        if align == "center":
+            left_pad = pad // 2
+            right_pad = pad - left_pad
+            body = f"{' ' * left_pad}{content}{' ' * right_pad}"
+        else:
+            body = f"{content}{' ' * pad}"
+        return f"{border_color}│{Ansi.RESET} {body} {border_color}│{Ansi.RESET}"
+
+    @classmethod
+    def kv_row(
+        cls,
+        key: str,
+        value: str,
+        key_width: int = 8,
+        width: Optional[int] = None,
+        border_color: str = Ansi.CYAN,
+    ) -> str:
+        w = cls.width() if width is None else width
+        inner = w - 4
+        max_val = max(4, inner - key_width - 3)
+        val_fit = cls.truncate(value, max_val)
+        return cls.row(
+            f"{Ansi.GRAY}{key:<{key_width}}{Ansi.RESET} {Ansi.DIM}│{Ansi.RESET} {val_fit}",
+            width=w,
+            border_color=border_color,
+        )
+
+    @staticmethod
+    def progress_bar(
+        percent: int,
+        bars: int = 10,
+        fill_color: str = Ansi.GREEN,
+        empty_color: str = Ansi.GRAY,
+        use_ansi: bool = True,
+    ) -> str:
+        pct = max(0, min(100, int(percent)))
+        filled = int(round((pct / 100.0) * bars))
+        empty = max(0, bars - filled)
+        if not use_ansi:
+            return ("█" * filled) + ("░" * empty)
+        return f"{fill_color}{'█' * filled}{empty_color}{'░' * empty}{Ansi.RESET}"
+
+    @classmethod
+    def section_header(cls, title: str, subtitle: str = "") -> str:
+        w = cls.width()
+        lines = [cls.top(w, color=Ansi.CYAN)]
+        lines.append(cls.row(f"{Ansi.BOLD}{Ansi.WHITE}◆ {title}{Ansi.RESET}", width=w, align="center"))
+        if subtitle:
+            lines.append(cls.row(f"{Ansi.DIM}{subtitle}{Ansi.RESET}", width=w, align="center"))
+        lines.append(cls.bottom(w, color=Ansi.CYAN))
+        return "\n".join(lines)
 
 
 def _extract_place_id_from_url(url: str) -> str:
@@ -203,11 +358,42 @@ def _default_is_root() -> bool:
 
 
 class Logger:
-    """Writes timestamped logs to stdout (optional) and a log file."""
+    """Writes timestamped logs to stdout (optional) and a size-rotated log file."""
 
-    def __init__(self, log_path: Optional[Path] = None, echo_stdout: bool = True) -> None:
+    def __init__(
+        self,
+        log_path: Optional[Path] = None,
+        echo_stdout: bool = True,
+        max_bytes: int = 1024 * 1024,
+        backup_count: int = 2,
+    ) -> None:
         self.log_path = log_path
         self.echo_stdout = echo_stdout
+        self.max_bytes = max(0, int(max_bytes))
+        self.backup_count = max(0, int(backup_count))
+
+    def _rotate_if_needed(self) -> None:
+        if self.log_path is None or self.max_bytes <= 0:
+            return
+        try:
+            if not self.log_path.exists():
+                return
+            if self.log_path.stat().st_size < self.max_bytes:
+                return
+            if self.backup_count == 0:
+                self.log_path.write_text("", encoding="utf-8")
+                return
+            oldest = Path(f"{self.log_path}.{self.backup_count}")
+            if oldest.exists():
+                oldest.unlink()
+            for idx in range(self.backup_count - 1, 0, -1):
+                src = Path(f"{self.log_path}.{idx}")
+                dst = Path(f"{self.log_path}.{idx + 1}")
+                if src.exists():
+                    src.replace(dst)
+            self.log_path.replace(Path(f"{self.log_path}.1"))
+        except OSError:
+            pass
 
     def log(self, message: str, level: str = "INFO") -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -217,6 +403,7 @@ class Logger:
         if self.log_path is not None:
             try:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._rotate_if_needed()
                 with self.log_path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
             except OSError:
@@ -251,6 +438,19 @@ class ShellRunner:
             return base
         raise ValueError(f"Unsupported mode: {self.mode!r} (expected 'root' or 'adb')")
 
+    def _build_binary_command(self, cmd: str) -> List[str]:
+        if self.mode == "root":
+            if self.is_root_fn():
+                return ["sh", "-c", cmd]
+            return ["su", "-c", cmd]
+        if self.mode == "adb":
+            base = ["adb"]
+            if self.adb_serial:
+                base.extend(["-s", self.adb_serial])
+            base.extend(["exec-out", cmd])
+            return base
+        raise ValueError(f"Unsupported mode: {self.mode!r} (expected 'root' or 'adb')")
+
     def run(self, cmd: str, timeout: Optional[int] = None) -> Tuple[int, str, str]:
         args = self._build_command(cmd)
         effective_timeout = self.timeout if timeout is None else timeout
@@ -270,6 +470,24 @@ class ShellRunner:
             return -1, "", f"Command timed out after {effective_timeout}s"
         except OSError as exc:
             return -1, "", f"OS error: {exc}"
+
+    def run_bytes(self, cmd: str, timeout: Optional[int] = None) -> Tuple[int, bytes, str]:
+        args = self._build_binary_command(cmd)
+        effective_timeout = self.timeout if timeout is None else timeout
+        try:
+            proc = subprocess.run(
+                args,
+                capture_output=True,
+                timeout=effective_timeout,
+            )
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            return proc.returncode, proc.stdout, err
+        except FileNotFoundError as exc:
+            return -1, b"", f"Command not found: {exc}"
+        except subprocess.TimeoutExpired:
+            return -1, b"", f"Command timed out after {effective_timeout}s"
+        except OSError as exc:
+            return -1, b"", f"OS error: {exc}"
 
     def check_access(self) -> Tuple[bool, str]:
         rc, out, err = self.run("id")
@@ -394,6 +612,134 @@ def scan_roblox_packages(shell: ShellRunner) -> List[str]:
     return found
 
 
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+DISCORD_COLOR_GREEN = 0x2ECC71
+DISCORD_COLOR_ORANGE = 0xF39C12
+DISCORD_COLOR_RED = 0xE74C3C
+DISCORD_COLOR_BLUE = 0x3498DB
+
+
+def parse_meminfo(raw: str) -> Optional[Dict[str, int]]:
+    """Parse Android /proc/meminfo text into MB statistics."""
+    values_kb: Dict[str, int] = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":") and parts[1].isdigit():
+            values_kb[parts[0][:-1]] = int(parts[1])
+
+    total_kb = values_kb.get("MemTotal", 0)
+    if total_kb <= 0:
+        return None
+
+    if "MemAvailable" in values_kb:
+        avail_kb = values_kb["MemAvailable"]
+    else:
+        avail_kb = (
+            values_kb.get("MemFree", 0)
+            + values_kb.get("Buffers", 0)
+            + values_kb.get("Cached", 0)
+        )
+
+    avail_kb = max(0, min(avail_kb, total_kb))
+    total_mb = total_kb // 1024
+    available_mb = avail_kb // 1024
+    used_mb = max(0, total_mb - available_mb)
+    used_percent = int(round((used_mb / total_mb) * 100)) if total_mb > 0 else 0
+    return {
+        "total_mb": total_mb,
+        "available_mb": available_mb,
+        "used_mb": used_mb,
+        "used_percent": used_percent,
+    }
+
+
+def get_device_ram_info(shell: Any) -> Optional[Dict[str, int]]:
+    """Read Android device RAM statistics via /proc/meminfo."""
+    if shell is None or not hasattr(shell, "run"):
+        return None
+    res = shell.run("cat /proc/meminfo")
+    if not isinstance(res, tuple) or len(res) != 3:
+        return None
+    rc, out, _ = res
+    if rc != 0 or not isinstance(out, str) or not out:
+        return None
+    return parse_meminfo(out)
+
+
+def capture_screenshot(shell: Any, max_bytes: int = 7_500_000) -> Optional[bytes]:
+    """Capture a PNG screenshot from Android via `screencap -p`."""
+    if shell is None or not hasattr(shell, "run_bytes"):
+        return None
+    res = shell.run_bytes("screencap -p", timeout=10)
+    if not isinstance(res, tuple) or len(res) != 3:
+        return None
+    rc, data, _ = res
+    if rc != 0 or not isinstance(data, (bytes, bytearray)) or not data or len(data) > max_bytes:
+        return None
+    raw = bytes(data)
+    if raw.startswith(PNG_MAGIC):
+        return raw
+    # Skip any leading shell/su warning text before the PNG header
+    idx = raw.find(PNG_MAGIC)
+    if idx > 0 and (len(raw) - idx) <= max_bytes:
+        return raw[idx:]
+    return None
+
+
+def build_discord_embed(
+    title: str,
+    description: str = "",
+    color: int = DISCORD_COLOR_BLUE,
+    fields: Optional[List[Tuple[str, str, bool]]] = None,
+    footer: str = "Roblox Auto Rejoin • Android/VSPhone",
+) -> Dict[str, Any]:
+    """Build a Discord webhook embed payload dictionary."""
+    embed: Dict[str, Any] = {
+        "title": title,
+        "color": int(color),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if description:
+        embed["description"] = description
+    if fields:
+        embed["fields"] = [
+            {"name": str(name), "value": str(value), "inline": bool(inline)}
+            for name, value, inline in fields
+        ]
+    if footer:
+        embed["footer"] = {"text": footer}
+    return embed
+
+
+def _encode_multipart_form_data(
+    payload_json: Dict[str, Any],
+    file_field: str,
+    filename: str,
+    file_bytes: bytes,
+    content_type: str = "image/png",
+) -> Tuple[bytes, str]:
+    """Encode a Discord multipart/form-data webhook body without external libraries."""
+    boundary = f"----RobloxAutoRejoin{uuid.uuid4().hex}"
+    crlf = b"\r\n"
+    parts: List[bytes] = [
+        f"--{boundary}".encode("ascii"),
+        b'Content-Disposition: form-data; name="payload_json"',
+        b"Content-Type: application/json",
+        b"",
+        json.dumps(payload_json, ensure_ascii=False).encode("utf-8"),
+        f"--{boundary}".encode("ascii"),
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"'.encode(
+            "utf-8"
+        ),
+        f"Content-Type: {content_type}".encode("ascii"),
+        b"",
+        file_bytes,
+        f"--{boundary}--".encode("ascii"),
+        b"",
+    ]
+    return crlf.join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 class RobloxApiClient:
     """Public Roblox HTTP API + Discord webhook client (no .ROBLOSECURITY cookie needed)."""
 
@@ -509,12 +855,74 @@ class RobloxApiClient:
                     return results
         return results
 
-    def send_discord_webhook(self, webhook_url: str, message: str) -> bool:
+    def check_internet(self, timeout: int = 5) -> bool:
+        """Check whether internet connectivity and Roblox endpoints are reachable."""
+        urls = (
+            "https://connectivitycheck.gstatic.com/generate_204",
+            "https://www.roblox.com/",
+        )
+        for url in urls:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": self.user_agent},
+                method="HEAD",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    if status < 500:
+                        return True
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500:
+                    return True
+            except (urllib.error.URLError, ValueError, OSError):
+                continue
+        return False
+
+    def send_discord_webhook(
+        self,
+        webhook_url: str,
+        message: str = "",
+        embed: Optional[Dict[str, Any]] = None,
+        image_bytes: Optional[bytes] = None,
+        image_filename: str = "screenshot.png",
+    ) -> bool:
         url = webhook_url.strip()
         if not url:
             return False
+        payload: Dict[str, Any] = {}
+        if embed is not None:
+            embed_copy = dict(embed)
+            if image_bytes:
+                embed_copy["image"] = {"url": f"attachment://{image_filename}"}
+            payload["embeds"] = [embed_copy]
+        else:
+            payload["content"] = message
+
         try:
-            status, _ = self._post_json(url, {"content": message})
+            if image_bytes:
+                body, content_type = _encode_multipart_form_data(
+                    payload_json=payload,
+                    file_field="files[0]",
+                    filename=image_filename,
+                    file_bytes=image_bytes,
+                    content_type="image/png",
+                )
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Content-Type": content_type,
+                        "Accept": "application/json",
+                        "User-Agent": self.user_agent,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=max(self.timeout, 15)) as resp:
+                    status = getattr(resp, "status", 200)
+                    return 200 <= status < 300
+
+            status, _ = self._post_json(url, payload)
             return 200 <= status < 300
         except (urllib.error.URLError, ValueError, OSError):
             return False
@@ -699,13 +1107,47 @@ class RobloxClientMonitor:
         rc, _, _ = self.shell.run(f"input tap {self.tap_x} {self.tap_y}")
         return rc == 0
 
-    def relaunch(self, reason: str) -> bool:
+    def _cache_dirs(self) -> List[str]:
+        pkg = self.package_name
+        return [
+            f"/data/data/{pkg}/cache",
+            f"/data/data/{pkg}/code_cache",
+            f"/data/user/0/{pkg}/cache",
+            f"/data/user/0/{pkg}/code_cache",
+            f"/storage/emulated/0/Android/data/{pkg}/cache",
+        ]
+
+    def clear_cache(self, trim_memory: bool = False) -> bool:
+        """Clear Roblox cache directories without touching login/session data."""
+        quoted = " ".join(shlex.quote(d) for d in self._cache_dirs())
+        cmd = (
+            f"for d in {quoted}; do "
+            'if [ -d "$d" ]; then rm -rf "$d"/* 2>/dev/null || true; fi; '
+            "done"
+        )
+        rc, _, _ = self.shell.run(cmd)
+        if trim_memory:
+            self.shell.run("am kill-all 2>/dev/null || true")
+        self._log(
+            "Cleared Roblox cache" + (" + trimmed background RAM" if trim_memory else "")
+        )
+        return rc == 0
+
+    def relaunch(
+        self,
+        reason: str,
+        clear_cache: bool = False,
+        trim_memory: bool = False,
+    ) -> bool:
         pkg_q = shlex.quote(self.package_name)
         uri_q = shlex.quote(self.launch_uri)
         comp_q = shlex.quote(f"{self.package_name}/com.roblox.client.ActivityProtocolLaunch")
 
         self._log(f"Restarting Roblox ({reason})...")
         self.shell.run(f"am force-stop {pkg_q}")
+
+        if clear_cache:
+            self.clear_cache(trim_memory=trim_memory)
 
         if self.relaunch_delay_seconds > 0:
             self.sleep_fn(self.relaunch_delay_seconds)
@@ -772,26 +1214,94 @@ class AutoRejoinRunner:
         self.presence_offline_count: int = 0
         self.last_presence: Optional[int] = None
         self.rejoin_count: int = 0
+        self.cache_clear_count: int = 0
+        self.network_ok: bool = True
+        self.next_network_retry_at: float = 0.0
+        self.network_backoff_step: int = 0
+        self.pending_rejoin_reason: Optional[str] = None
+        self.last_status_note: str = ""
 
     def _log(self, message: str, level: str = "INFO") -> None:
         if self.logger is not None:
             self.logger.log(message, level=level)
 
+    def _check_network_before_rejoin(self, reason: str, ts: float) -> bool:
+        if not self.config.get("enable_network_check", True):
+            self.network_ok = True
+            self.last_status_note = ""
+            return True
+
+        if ts < self.next_network_retry_at:
+            remaining = max(1, int(self.next_network_retry_at - ts))
+            self.last_status_note = f"Network offline (retry in {remaining}s)"
+            return False
+
+        online = bool(self.api.check_internet())
+        if online:
+            if not self.network_ok:
+                self._log(f"[{self.monitor.package_name}] Internet connectivity restored")
+            self.network_ok = True
+            self.network_backoff_step = 0
+            self.next_network_retry_at = 0.0
+            self.last_status_note = ""
+            return True
+
+        base_backoff = max(5.0, float(self.config.get("network_retry_backoff_seconds", 15) or 15))
+        delay = min(60.0, base_backoff * (2 ** min(self.network_backoff_step, 3)))
+        self.network_ok = False
+        self.network_backoff_step += 1
+        self.next_network_retry_at = ts + delay
+        self.last_status_note = f"Network offline (retry in {int(delay)}s)"
+        self._log(
+            f"[{self.monitor.package_name}] Network offline — delaying rejoin ({reason}) for {int(delay)}s",
+            level="WARN",
+        )
+        return False
+
     def trigger_rejoin(self, reason: str, now: Optional[float] = None) -> bool:
         ts = self.clock_fn() if now is None else now
-        ok = self.monitor.relaunch(reason)
+        webhook = str(self.config.get("discord_webhook_url", "")).strip()
+        attach_ss = bool(self.config.get("discord_attach_screenshot", True))
+        shell = getattr(self.monitor, "shell", None)
+
+        # Capture screenshot before force-stop so Discord shows the disconnect/error state
+        screenshot_bytes: Optional[bytes] = None
+        if webhook and attach_ss and reason != "Initial launch":
+            screenshot_bytes = capture_screenshot(shell)
+
+        ram_info = get_device_ram_info(shell)
+        next_count = self.rejoin_count + 1
+        clear_every = int(self.config.get("clear_cache_every_rejoins", 0) or 0)
+        low_ram_mb = int(self.config.get("low_ram_threshold_mb", 0) or 0)
+        is_low_ram = bool(
+            low_ram_mb > 0 and ram_info is not None and ram_info["available_mb"] < low_ram_mb
+        )
+        should_clear_cache = bool(
+            (clear_every > 0 and (next_count % clear_every == 0)) or is_low_ram
+        )
+
+        if should_clear_cache:
+            ok = self.monitor.relaunch(reason, clear_cache=True, trim_memory=is_low_ram)
+            self.cache_clear_count += 1
+        else:
+            ok = self.monitor.relaunch(reason)
+
         self.last_launch_at = ts
         self.last_presence_check_at = ts
         self.last_afk_tap_at = ts
         self.presence_offline_count = 0
         self.last_presence = None
-        self.rejoin_count += 1
+        self.rejoin_count = next_count
+        self.pending_rejoin_reason = None
+        self.last_status_note = ""
         self.monitor.reset_freeze_timer(ts)
         self.monitor.snapshot_log_baseline()
 
-        webhook = str(self.config.get("discord_webhook_url", "")).strip()
         if webhook:
             pkg = self.monitor.package_name
+            account_label = (
+                str(self.config.get("username") or self.config.get("label") or "").strip() or "-"
+            )
             status_txt = "Success" if ok else "Failed"
             msg = (
                 f"**[Roblox Auto Rejoin]** `{pkg}`\n"
@@ -801,23 +1311,72 @@ class AutoRejoinRunner:
             err_detail = str(getattr(self.monitor, "last_launch_error", "") or "").strip()
             if not ok and err_detail:
                 msg += f"\n- Error: `{err_detail}`"
-            self.api.send_discord_webhook(webhook, msg)
+
+            if not ok:
+                embed_color = DISCORD_COLOR_RED
+                embed_title = "🔴 Roblox Launch Failed"
+            elif reason == "Initial launch":
+                embed_color = DISCORD_COLOR_GREEN
+                embed_title = "🟢 Roblox Auto Rejoin Started"
+            else:
+                embed_color = DISCORD_COLOR_ORANGE
+                embed_title = "🟠 Roblox Auto Rejoin Triggered"
+
+            fields: List[Tuple[str, str, bool]] = [
+                ("📦 Package", f"`{pkg}`", True),
+                ("👤 Account", f"**{account_label}**", True),
+                ("🔄 Launch", f"**{status_txt}** (`#{self.rejoin_count}`)", True),
+                ("📋 Reason", f"```{reason}```", False),
+            ]
+            if should_clear_cache:
+                cache_note = "Cache cleared" + (" + Low RAM trim" if is_low_ram else "")
+                fields.append(("🧹 Maintenance", cache_note, True))
+            if ram_info is not None:
+                bar = Ui.progress_bar(ram_info["used_percent"], bars=10, use_ansi=False)
+                fields.append(
+                    (
+                        "🧠 Device RAM",
+                        f"`{bar}` **{ram_info['used_percent']}%** ({ram_info['available_mb']}/{ram_info['total_mb']} MB free)",
+                        True,
+                    )
+                )
+            if not ok and err_detail:
+                fields.append(("⚠️ Error", f"`{err_detail}`", False))
+
+            embed = build_discord_embed(
+                title=embed_title,
+                color=embed_color,
+                fields=fields,
+            )
+            self.api.send_discord_webhook(
+                webhook,
+                msg,
+                embed=embed,
+                image_bytes=screenshot_bytes,
+            )
         return ok
+
+    def _trigger_if_online(self, reason: str, ts: float) -> Optional[str]:
+        if not self._check_network_before_rejoin(reason, ts):
+            self.pending_rejoin_reason = reason
+            return None
+        self.pending_rejoin_reason = None
+        self.trigger_rejoin(reason, now=ts)
+        return reason
 
     def check_once(self, now: Optional[float] = None) -> Optional[str]:
         ts = self.clock_fn() if now is None else now
 
+        if self.pending_rejoin_reason is not None:
+            return self._trigger_if_online(self.pending_rejoin_reason, ts)
+
         if self.last_launch_at is None:
-            reason = "Initial launch"
-            self.trigger_rejoin(reason, now=ts)
-            return reason
+            return self._trigger_if_online("Initial launch", ts)
 
         elapsed = ts - self.last_launch_at
         max_uptime_min = float(self.config.get("max_uptime_minutes", 0) or 0)
         if max_uptime_min > 0 and elapsed >= max_uptime_min * 60.0:
-            reason = f"Scheduled restart ({int(max_uptime_min)}m)"
-            self.trigger_rejoin(reason, now=ts)
-            return reason
+            return self._trigger_if_online(f"Scheduled restart ({int(max_uptime_min)}m)", ts)
 
         startup_grace = float(self.config.get("startup_process_grace_seconds", 15))
         afk_interval = float(self.config.get("anti_afk_interval_seconds", 0) or 0)
@@ -833,14 +1392,10 @@ class AutoRejoinRunner:
             return None
 
         if not self.monitor.is_process_running():
-            reason = "Process not running (crashed/closed)"
-            self.trigger_rejoin(reason, now=ts)
-            return reason
+            return self._trigger_if_online("Process not running (crashed/closed)", ts)
 
         if self.config.get("check_foreground", True) and not self.monitor.is_in_foreground():
-            reason = "Not in foreground"
-            self.trigger_rejoin(reason, now=ts)
-            return reason
+            return self._trigger_if_online("Not in foreground", ts)
 
         join_grace = float(self.config.get("join_grace_period_seconds", 75))
         if elapsed < join_grace:
@@ -849,8 +1404,7 @@ class AutoRejoinRunner:
         if self.config.get("enable_log_detection", True):
             log_reason = self.monitor.check_log_disconnect()
             if log_reason:
-                self.trigger_rejoin(log_reason, now=ts)
-                return log_reason
+                return self._trigger_if_online(log_reason, ts)
 
         user_id = int(self.config.get("user_id", 0) or 0)
         presence_interval = float(self.config.get("presence_check_interval_seconds", 30))
@@ -874,14 +1428,12 @@ class AutoRejoinRunner:
                             f"Presence API offline (type={presence}, "
                             f"{self.presence_offline_count} strikes)"
                         )
-                        self.trigger_rejoin(reason, now=ts)
-                        return reason
+                        return self._trigger_if_online(reason, ts)
 
         if self.config.get("enable_freeze_detection", False):
             freeze_reason = self.monitor.check_screen_freeze(ts)
             if freeze_reason:
-                self.trigger_rejoin(freeze_reason, now=ts)
-                return freeze_reason
+                return self._trigger_if_online(freeze_reason, ts)
 
         return None
 
@@ -939,6 +1491,8 @@ class MultiAccountRunner:
         self.clock_fn = clock_fn
         self.sleep_fn = sleep_fn
         self.entries: List[Dict[str, Any]] = []
+        self.last_heartbeat_at: Optional[float] = None
+        self.last_ram_info: Optional[Dict[str, int]] = None
 
         accounts = [acc for acc in normalize_accounts(config) if acc.get("enabled", True)]
         if not accounts:
@@ -948,6 +1502,7 @@ class MultiAccountRunner:
         for acc in accounts:
             per_cfg = dict(config)
             per_cfg["package_name"] = acc["package_name"]
+            per_cfg["label"] = acc.get("label", "")
             per_cfg["place_id"] = acc.get("place_id", "")
             per_cfg["private_server_url"] = acc.get("private_server_url", "")
             per_cfg["username"] = acc.get("username", "")
@@ -992,58 +1547,215 @@ class MultiAccountRunner:
                 }
             )
 
+    @staticmethod
+    def _format_uptime(runner: AutoRejoinRunner, ts: float) -> str:
+        if runner.last_launch_at is None:
+            return "-"
+        sec = max(0, int(ts - runner.last_launch_at))
+        hours, rem = divmod(sec, 3600)
+        mins, rem_sec = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}h{mins:02d}m"
+        return f"{mins}m{rem_sec:02d}s"
+
+    @staticmethod
+    def _format_presence_plain(runner: AutoRejoinRunner) -> str:
+        uid = int(runner.config.get("user_id", 0) or 0)
+        if uid <= 0:
+            return "Process/Log"
+        if runner.last_presence == 2:
+            return "InGame"
+        if runner.last_presence is None:
+            return "Pending"
+        return f"Code={runner.last_presence}"
+
+    def maybe_send_heartbeat(self, now: Optional[float] = None) -> bool:
+        """Send periodic Discord status summary embed (+ optional screenshot)."""
+        webhook = str(self.config.get("discord_webhook_url", "")).strip()
+        hb_min = float(self.config.get("discord_heartbeat_minutes", 0) or 0)
+        if not webhook or hb_min <= 0:
+            return False
+
+        ts = self.clock_fn() if now is None else now
+        if self.last_heartbeat_at is None:
+            self.last_heartbeat_at = ts
+            return False
+
+        if (ts - self.last_heartbeat_at) < hb_min * 60.0:
+            return False
+
+        self.last_heartbeat_at = ts
+        ram_info = self.last_ram_info or get_device_ram_info(self.shell)
+        fields: List[Tuple[str, str, bool]] = []
+        for entry in self.entries:
+            acc = entry["account"]
+            runner: AutoRejoinRunner = entry["runner"]
+            pkg = acc["package_name"]
+            label = acc.get("username") or acc.get("label") or "-"
+            uptime_str = self._format_uptime(runner, ts)
+            pres_str = self._format_presence_plain(runner)
+            note = runner.last_status_note or entry["last_event"]
+            status_icon = "🟢" if pres_str in ("InGame", "Process/Log") else ("🟡" if pres_str == "Pending" else "🟠")
+            fields.append(
+                (
+                    f"{status_icon} {pkg} ({label})",
+                    f"Status: **{pres_str}** • Uptime: `{uptime_str}` • Rejoins: `{runner.rejoin_count}`\n↳ {note}",
+                    False,
+                )
+            )
+
+        if ram_info is not None:
+            bar = Ui.progress_bar(ram_info["used_percent"], bars=10, use_ansi=False)
+            fields.append(
+                (
+                    "🧠 Device RAM",
+                    f"`{bar}` **{ram_info['used_percent']}%** ({ram_info['available_mb']}/{ram_info['total_mb']} MB free)",
+                    True,
+                )
+            )
+        fields.append(("⚙️ Mode", f"`{self.config.get('mode', 'root')}`", True))
+
+        embed = build_discord_embed(
+            title=f"💙 Heartbeat Report • {len(self.entries)} app(s)",
+            color=DISCORD_COLOR_BLUE,
+            fields=fields,
+        )
+        screenshot_bytes = (
+            capture_screenshot(self.shell)
+            if self.config.get("discord_attach_screenshot", True)
+            else None
+        )
+        summary_msg = f"**[Roblox Auto Rejoin]** Heartbeat ({len(self.entries)} app(s))"
+        return self.api.send_discord_webhook(
+            webhook,
+            summary_msg,
+            embed=embed,
+            image_bytes=screenshot_bytes,
+        )
+
     def check_once_all(self, now: Optional[float] = None) -> Dict[str, Optional[str]]:
         ts = self.clock_fn() if now is None else now
+        self.last_ram_info = get_device_ram_info(self.shell)
         results: Dict[str, Optional[str]] = {}
         for entry in self.entries:
             pkg = entry["account"]["package_name"]
-            reason = entry["runner"].check_once(now=ts)
+            runner: AutoRejoinRunner = entry["runner"]
+            reason = runner.check_once(now=ts)
             if reason:
                 entry["last_event"] = reason
+            elif runner.last_status_note:
+                entry["last_event"] = runner.last_status_note
             results[pkg] = reason
+        self.maybe_send_heartbeat(now=ts)
         return results
 
     @staticmethod
     def _format_presence(runner: AutoRejoinRunner) -> str:
         uid = int(runner.config.get("user_id", 0) or 0)
         if uid <= 0:
-            return "Process/Log"
+            return f"{Ansi.CYAN}● Process/Log{Ansi.RESET}"
         if runner.last_presence == 2:
-            return f"{Ansi.GREEN}InGame{Ansi.RESET}"
+            return f"{Ansi.GREEN}● InGame{Ansi.RESET}"
         if runner.last_presence is None:
-            return f"{Ansi.DIM}Pending{Ansi.RESET}"
-        return f"{Ansi.YELLOW}Code={runner.last_presence}{Ansi.RESET}"
+            return f"{Ansi.DIM}◐ Pending{Ansi.RESET}"
+        return f"{Ansi.YELLOW}▲ Code={runner.last_presence}{Ansi.RESET}"
+
+    def _format_ram_line(self, ram_info: Optional[Dict[str, int]]) -> Optional[str]:
+        if ram_info is None:
+            return None
+        avail = ram_info["available_mb"]
+        total = ram_info["total_mb"]
+        pct = ram_info["used_percent"]
+        low_thresh = int(self.config.get("low_ram_threshold_mb", 300) or 0)
+        if low_thresh > 0 and avail < low_thresh:
+            color = Ansi.RED
+        elif avail < max(500, low_thresh * 2):
+            color = Ansi.YELLOW
+        else:
+            color = Ansi.GREEN
+        bar = Ui.progress_bar(pct, bars=10, fill_color=color)
+        return f"RAM [{bar}] {color}{pct}%{Ansi.RESET} {Ansi.DIM}({avail}/{total} MB free){Ansi.RESET}"
 
     def render_dashboard(self, now: Optional[float] = None) -> str:
         ts = self.clock_fn() if now is None else now
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = datetime.now().strftime("%H:%M:%S")
+        w = Ui.width()
+        any_net_offline = any(not e["runner"].network_ok for e in self.entries)
+        net_badge = (
+            f"{Ansi.RED}✗ OFFLINE{Ansi.RESET}"
+            if any_net_offline
+            else f"{Ansi.GREEN}● OK{Ansi.RESET}"
+        )
+        mode_str = str(self.config.get("mode", "root")).upper()
+        ram_info = (
+            self.last_ram_info
+            if self.last_ram_info is not None
+            else get_device_ram_info(self.shell)
+        )
+
         lines = [
-            f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}",
-            f"{Ansi.CYAN}{Ansi.BOLD}  ROBLOX AUTO REJOIN | LIVE DASHBOARD{Ansi.RESET}",
-            f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}",
-            f" Time: {now_str} | Mode: {self.config.get('mode')} | Apps: {len(self.entries)}",
-            f"{Ansi.DIM}----------------------------------------------{Ansi.RESET}",
+            Ui.top(w, title="● ROBLOX AUTO REJOIN | LIVE DASHBOARD", color=Ansi.CYAN),
+            Ui.row(
+                f"{Ansi.GRAY}Time:{Ansi.RESET} {Ansi.WHITE}{now_str}{Ansi.RESET}  "
+                f"{Ansi.GRAY}Mode:{Ansi.RESET} {Ansi.CYAN}{mode_str}{Ansi.RESET}  "
+                f"{Ansi.GRAY}Apps:{Ansi.RESET} {Ansi.WHITE}{len(self.entries)}{Ansi.RESET}  "
+                f"{Ansi.GRAY}Net:{Ansi.RESET} {net_badge}",
+                width=w,
+            ),
         ]
-        for entry in self.entries:
+        ram_line = self._format_ram_line(ram_info)
+        if ram_line:
+            lines.append(Ui.row(ram_line, width=w))
+
+        lines.append(Ui.sep(w, title="MONITORS", color=Ansi.CYAN))
+
+        for idx, entry in enumerate(self.entries):
             acc = entry["account"]
             runner: AutoRejoinRunner = entry["runner"]
             pkg = acc["package_name"]
             label = acc.get("username") or acc.get("label") or "-"
-            if runner.last_launch_at is None:
-                uptime_str = "-"
-            else:
-                sec = max(0, int(ts - runner.last_launch_at))
-                mins, rem_sec = divmod(sec, 60)
-                uptime_str = f"{mins}m{rem_sec:02d}s"
+            uptime_str = self._format_uptime(runner, ts)
             status_str = self._format_presence(runner)
+            event_str = runner.last_status_note or entry["last_event"]
+            event_color = Ansi.RED if not runner.network_ok else Ansi.DIM
+
             lines.append(
-                f" {Ansi.WHITE}{pkg}{Ansi.RESET} ({label}) | {status_str}"
+                Ui.row(
+                    f"{Ansi.BOLD}{Ansi.WHITE}{pkg}{Ansi.RESET} "
+                    f"{Ansi.GRAY}({label}){Ansi.RESET}  {status_str}",
+                    width=w,
+                )
             )
-            lines.append(
-                f"   Uptime: {uptime_str} | Rejoins: {runner.rejoin_count} | {entry['last_event']}"
+            stats_line = (
+                f"  {Ansi.GRAY}Uptime:{Ansi.RESET} {Ansi.WHITE}{uptime_str}{Ansi.RESET}  "
+                f"{Ansi.GRAY}↻ Rejoins:{Ansi.RESET} {Ansi.YELLOW}{runner.rejoin_count}{Ansi.RESET}"
             )
-        lines.append(f"{Ansi.DIM}----------------------------------------------{Ansi.RESET}")
-        lines.append(f"{Ansi.YELLOW} Press Ctrl+C to stop and return to menu{Ansi.RESET}")
+            if runner.cache_clear_count > 0:
+                stats_line += (
+                    f"  {Ansi.GRAY}Cache:{Ansi.RESET} {Ansi.CYAN}{runner.cache_clear_count}{Ansi.RESET}"
+                )
+            lines.append(Ui.row(stats_line, width=w))
+            lines.append(Ui.row(f"  {event_color}↳ {event_str}{Ansi.RESET}", width=w))
+            if idx < len(self.entries) - 1:
+                lines.append(Ui.sep(w, color=Ansi.GRAY))
+
+        hb_min = int(self.config.get("discord_heartbeat_minutes", 0) or 0)
+        webhook_set = bool(str(self.config.get("discord_webhook_url", "")).strip())
+        dc_info = (
+            f"Discord: {Ansi.GREEN}ON{Ansi.RESET}"
+            + (f" ({hb_min}m)" if hb_min > 0 else "")
+            if webhook_set
+            else f"Discord: {Ansi.DIM}OFF{Ansi.RESET}"
+        )
+        lines.append(Ui.sep(w, color=Ansi.CYAN))
+        lines.append(
+            Ui.row(
+                f"{Ansi.YELLOW}Ctrl+C{Ansi.RESET} {Ansi.DIM}to stop{Ansi.RESET}  "
+                f"{Ansi.GRAY}•{Ansi.RESET}  {dc_info}",
+                width=w,
+            )
+        )
+        lines.append(Ui.bottom(w, color=Ansi.CYAN))
         return "\n".join(lines)
 
     def run_dashboard_forever(self) -> None:
@@ -1122,6 +1834,19 @@ def save_config(config_path: Path, cfg: Dict[str, Any]) -> None:
         fh.write("\n")
 
 
+def _build_logger(config_path: Path, cfg: Dict[str, Any], echo_stdout: bool = False) -> Logger:
+    log_file = str(cfg.get("log_file", "")).strip()
+    log_path = (config_path.parent / log_file) if log_file else None
+    max_kb = int(cfg.get("max_log_size_kb", 1024) or 0)
+    backups = int(cfg.get("max_log_backups", 2) or 0)
+    return Logger(
+        log_path,
+        echo_stdout=echo_stdout,
+        max_bytes=max(0, max_kb) * 1024,
+        backup_count=max(0, backups),
+    )
+
+
 def _sync_legacy_fields_from_accounts(cfg: Dict[str, Any]) -> None:
     accounts = cfg.get("accounts")
     if isinstance(accounts, list) and accounts:
@@ -1167,12 +1892,14 @@ class ManagerTUI:
         return ShellRunner(mode=self.cfg.get("mode", "root"), adb_serial=self.cfg.get("adb_serial", ""))
 
     def _print_banner(self) -> None:
+        w = Ui.width()
         shell = self._shell()
         access_ok, _ = shell.check_access()
+        mode_str = str(self.cfg.get("mode", "root")).upper()
         badge = (
-            f"{Ansi.GREEN}OK{Ansi.RESET}"
+            f"{Ansi.GREEN}● {mode_str} OK{Ansi.RESET}"
             if access_ok
-            else f"{Ansi.RED}NO ACCESS{Ansi.RESET}"
+            else f"{Ansi.RED}✗ {mode_str} NO ACCESS{Ansi.RESET}"
         )
         accounts = normalize_accounts(self.cfg)
         enabled_count = sum(1 for a in accounts if a.get("enabled", True))
@@ -1184,13 +1911,60 @@ class ManagerTUI:
             ),
             "Not set",
         )
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}")
-        print(f"{Ansi.CYAN}{Ansi.BOLD}       ROBLOX AUTO REJOIN MANAGER{Ansi.RESET}")
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=============================================={Ansi.RESET}")
-        print(f" Access : {badge}  |  Mode: {self.cfg.get('mode')}")
-        print(f" Apps   : {Ansi.GREEN}{enabled_count}/{len(accounts)} enabled{Ansi.RESET}")
-        print(f" Target : {str(first_target)[:36]}")
-        print(f"{Ansi.CYAN}----------------------------------------------{Ansi.RESET}")
+        ram_info = get_device_ram_info(shell) if access_ok else None
+        webhook_set = bool(str(self.cfg.get("discord_webhook_url", "")).strip())
+        hb_min = int(self.cfg.get("discord_heartbeat_minutes", 0) or 0)
+        ss_on = bool(self.cfg.get("discord_attach_screenshot", True))
+        if webhook_set:
+            dc_parts = ["SS" if ss_on else "No-SS"]
+            if hb_min > 0:
+                dc_parts.append(f"{hb_min}m")
+            discord_str = f"{Ansi.GREEN}● ON{Ansi.RESET} {Ansi.DIM}({' • '.join(dc_parts)}){Ansi.RESET}"
+        else:
+            discord_str = f"{Ansi.DIM}○ OFF{Ansi.RESET}"
+
+        cache_every = int(self.cfg.get("clear_cache_every_rejoins", 0) or 0)
+        net_on = bool(self.cfg.get("enable_network_check", True))
+        guard_str = (
+            f"Cache:{Ansi.CYAN}{f'/{cache_every}' if cache_every > 0 else 'OFF'}{Ansi.RESET}  "
+            f"Net:{Ansi.GREEN + 'ON' if net_on else Ansi.DIM + 'OFF'}{Ansi.RESET}"
+        )
+
+        print(Ui.top(w, color=Ansi.CYAN))
+        print(
+            Ui.row(
+                f"{Ansi.BOLD}{Ansi.CYAN}◆ ROBLOX AUTO REJOIN MANAGER ◆{Ansi.RESET}",
+                width=w,
+                align="center",
+            )
+        )
+        print(
+            Ui.row(
+                f"{Ansi.DIM}Android Root • VSPhone • Cloud Phone • ADB{Ansi.RESET}",
+                width=w,
+                align="center",
+            )
+        )
+        print(Ui.sep(w, title="STATUS", color=Ansi.CYAN))
+        print(Ui.kv_row("Access", badge, width=w))
+        if ram_info is not None:
+            avail = ram_info["available_mb"]
+            total = ram_info["total_mb"]
+            pct = ram_info["used_percent"]
+            low_thresh = int(self.cfg.get("low_ram_threshold_mb", 300) or 0)
+            r_col = Ansi.RED if (low_thresh > 0 and avail < low_thresh) else (Ansi.YELLOW if avail < 500 else Ansi.GREEN)
+            bar = Ui.progress_bar(pct, bars=8, fill_color=r_col)
+            ram_val = f"[{bar}] {r_col}{pct}%{Ansi.RESET} {Ansi.DIM}{avail}/{total}MB{Ansi.RESET}"
+            print(Ui.kv_row("RAM", ram_val, width=w))
+        print(
+            Ui.kv_row(
+                "Apps",
+                f"{Ansi.GREEN}{enabled_count}/{len(accounts)}{Ansi.RESET} enabled  {Ansi.DIM}•{Ansi.RESET}  {guard_str}",
+                width=w,
+            )
+        )
+        print(Ui.kv_row("Target", f"{Ansi.WHITE}{first_target}{Ansi.RESET}", width=w))
+        print(Ui.kv_row("Discord", discord_str, width=w))
 
     def _menu_start_dashboard(self) -> None:
         shell = self._shell()
@@ -1200,9 +1974,7 @@ class ManagerTUI:
             self._pause()
             return
 
-        log_file = str(self.cfg.get("log_file", "")).strip()
-        log_path = (self.config_path.parent / log_file) if log_file else None
-        logger = Logger(log_path, echo_stdout=False)
+        logger = _build_logger(self.config_path, self.cfg, echo_stdout=False)
         try:
             runner = MultiAccountRunner(config=self.cfg, shell=shell, api=self.api, logger=logger)
         except ValueError as exc:
@@ -1216,7 +1988,7 @@ class ManagerTUI:
 
     def _menu_scan_packages(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Scan Roblox / Cloned Packages ==={Ansi.RESET}")
+        print(Ui.section_header("Scan Roblox / Cloned Packages"))
         shell = self._shell()
         discovered = scan_roblox_packages(shell)
         accounts = normalize_accounts(self.cfg)
@@ -1290,7 +2062,7 @@ class ManagerTUI:
 
     def _menu_configure_game(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Set Game / Private Server ==={Ansi.RESET}")
+        print(Ui.section_header("Set Game / Private Server"))
         accounts = normalize_accounts(self.cfg)
         for idx, acc in enumerate(accounts, start=1):
             print(f"  [{idx}] {acc['package_name']} ({acc.get('label', '-')})")
@@ -1371,7 +2143,7 @@ class ManagerTUI:
 
     def _menu_configure_accounts_webhook(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Presence API & Discord Webhook ==={Ansi.RESET}")
+        print(Ui.section_header("Presence API & Discord Webhook"))
         accounts = normalize_accounts(self.cfg)
         for idx, acc in enumerate(accounts, start=1):
             print(
@@ -1397,32 +2169,95 @@ class ManagerTUI:
                         acc["user_id"] = int(manual)
 
         webhook = input(
-            f"\nDiscord Webhook URL (current: {self.cfg.get('discord_webhook_url', '') or 'None'}): "
+            f"\nDiscord Webhook URL (type 'clear' to remove) (current: {self.cfg.get('discord_webhook_url', '') or 'None'}): "
         ).strip()
-        if webhook:
+        if webhook.lower() in ("clear", "none", "-"):
+            self.cfg["discord_webhook_url"] = ""
+        elif webhook:
             self.cfg["discord_webhook_url"] = webhook
+
+        if self.cfg.get("discord_webhook_url"):
+            cur_ss = "y" if self.cfg.get("discord_attach_screenshot", True) else "n"
+            ans_ss = input(f"Attach screenshot (screencap) to Discord alerts? (y/n) (current: {cur_ss}): ").strip().lower()
+            if ans_ss in ("y", "yes", "1", "true"):
+                self.cfg["discord_attach_screenshot"] = True
+            elif ans_ss in ("n", "no", "0", "false"):
+                self.cfg["discord_attach_screenshot"] = False
+
+            cur_hb = self.cfg.get("discord_heartbeat_minutes", 60)
+            val_hb = input(f"Heartbeat summary interval (min, 0=off) (current: {cur_hb}): ").strip()
+            if val_hb:
+                try:
+                    self.cfg["discord_heartbeat_minutes"] = max(0, int(val_hb))
+                except ValueError:
+                    print(f"{Ansi.YELLOW}Skipped heartbeat interval (not a number){Ansi.RESET}")
 
         self.cfg["accounts"] = accounts
         self._save()
         print(f"{Ansi.GREEN}Saved settings.{Ansi.RESET}")
+
+        if self.cfg.get("discord_webhook_url"):
+            test_ans = input("\nSend a Test Discord Embed (+ screenshot) now? (y/N): ").strip().lower()
+            if test_ans == "y":
+                shell = self._shell()
+                ram_info = get_device_ram_info(shell)
+                ss_bytes = (
+                    capture_screenshot(shell)
+                    if self.cfg.get("discord_attach_screenshot", True)
+                    else None
+                )
+                fields: List[Tuple[str, str, bool]] = [
+                    ("⚙️ Mode", f"`{self.cfg.get('mode', 'root')}`", True),
+                    ("📸 Screenshot", "Attached" if ss_bytes else "Skipped/Unavailable", True),
+                    ("💓 Heartbeat", f"`{self.cfg.get('discord_heartbeat_minutes', 0)}m`", True),
+                ]
+                if ram_info is not None:
+                    bar = Ui.progress_bar(ram_info["used_percent"], bars=10, use_ansi=False)
+                    fields.append(
+                        (
+                            "🧠 Device RAM",
+                            f"`{bar}` **{ram_info['used_percent']}%** ({ram_info['available_mb']}/{ram_info['total_mb']} MB free)",
+                            False,
+                        )
+                    )
+                embed = build_discord_embed(
+                    title="🟢 Discord Webhook Test Successful",
+                    description="Roblox Auto Rejoin is connected and ready.",
+                    color=DISCORD_COLOR_GREEN,
+                    fields=fields,
+                )
+                ok = self.api.send_discord_webhook(
+                    self.cfg["discord_webhook_url"],
+                    "Test message from Roblox Auto Rejoin",
+                    embed=embed,
+                    image_bytes=ss_bytes,
+                )
+                if ok:
+                    print(f"{Ansi.GREEN}[OK] Sent test embed to Discord!{Ansi.RESET}")
+                else:
+                    print(f"{Ansi.RED}[FAIL] Could not send to Discord Webhook.{Ansi.RESET}")
         self._pause()
 
     def _menu_settings(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Detection & Anti-AFK Settings ==={Ansi.RESET}")
+        print(Ui.section_header("Detection, Cache & Network Settings"))
         prompts = [
             ("check_interval_seconds", "Check interval (sec)", int),
             ("join_grace_period_seconds", "Join grace period (sec)", int),
             ("max_uptime_minutes", "Scheduled restart (min, 0=off)", int),
             ("anti_afk_interval_seconds", "Anti-AFK tap interval (sec, 0=off)", int),
             ("freeze_timeout_seconds", "Freeze timeout (sec)", int),
+            ("clear_cache_every_rejoins", "Auto-clear Roblox cache every N rejoins (0=off)", int),
+            ("low_ram_threshold_mb", "Low RAM threshold to clear cache (MB, 0=off)", int),
+            ("network_retry_backoff_seconds", "Network offline retry backoff (sec)", int),
+            ("max_log_size_kb", "Max log file size before rotate (KB, 0=off)", int),
         ]
         for key, label, caster in prompts:
             cur = self.cfg.get(key)
             val = input(f"{label} (current: {cur}): ").strip()
             if val:
                 try:
-                    self.cfg[key] = caster(val)
+                    self.cfg[key] = max(0, caster(val))
                 except ValueError:
                     print(f"{Ansi.YELLOW}Skipped {key} (not a number){Ansi.RESET}")
 
@@ -1430,6 +2265,7 @@ class ManagerTUI:
             ("check_foreground", "Check foreground app (y/n)"),
             ("enable_log_detection", "Check Roblox log errors (y/n)"),
             ("enable_freeze_detection", "Check screen freeze via screencap (y/n)"),
+            ("enable_network_check", "Check internet before rejoin (y/n)"),
         ):
             cur = "y" if self.cfg.get(key, False) else "n"
             ans = input(f"{label} (current: {cur}): ").strip().lower()
@@ -1469,7 +2305,7 @@ class ManagerTUI:
 
     def _menu_update_from_github(self) -> None:
         self._clear()
-        print(f"{Ansi.CYAN}{Ansi.BOLD}=== Update Script from GitHub ==={Ansi.RESET}")
+        print(Ui.section_header("Update Script from GitHub"))
         default_url = (
             str(self.cfg.get("update_url") or "").strip()
             or os.environ.get("REJOIN_UPDATE_URL", "").strip()
@@ -1499,7 +2335,7 @@ class ManagerTUI:
     def _menu_mode_and_adb(self) -> None:
         while True:
             self._clear()
-            print(f"{Ansi.CYAN}{Ansi.BOLD}=== Root / ADB Mode Settings ==={Ansi.RESET}")
+            print(Ui.section_header("Root / ADB Mode Settings"))
             print(f" Current mode : {Ansi.WHITE}{self.cfg.get('mode', 'root')}{Ansi.RESET}")
             print(f" ADB serial   : {self.cfg.get('adb_serial') or 'Auto (single device)'}")
             devices = list_adb_devices()
@@ -1585,20 +2421,29 @@ class ManagerTUI:
     def run(self) -> int:
         while True:
             self._clear()
+            w = Ui.width()
             self._print_banner()
-            print("  [1] Start Auto Rejoin (Live Dashboard)")
-            print("  [2] Scan Roblox / Cloned Packages")
-            print("  [3] Set Game / Search Map / VIP Link")
-            print("  [4] Set Username (Presence) & Discord")
-            print("  [5] Detection & Anti-AFK Settings")
-            print("  [6] Run Diagnostics & Test Launch")
-            print("  [7] Update Script from GitHub")
-            print("  [8] Root / ADB Mode (No-Root / Emulator)")
-            print("  [0] Exit")
-            print(f"{Ansi.CYAN}----------------------------------------------{Ansi.RESET}")
+            print(Ui.sep(w, title="CONTROL", color=Ansi.CYAN))
+            print(
+                Ui.row(
+                    f"{Ansi.GREEN}{Ansi.BOLD}[1]{Ansi.RESET} {Ansi.BOLD}{Ansi.GREEN}▸ Start Auto Rejoin (Live Dashboard){Ansi.RESET}",
+                    width=w,
+                )
+            )
+            print(Ui.sep(w, title="SETUP", color=Ansi.CYAN))
+            print(Ui.row(f"{Ansi.CYAN}[2]{Ansi.RESET} Scan Roblox / Cloned Packages", width=w))
+            print(Ui.row(f"{Ansi.CYAN}[3]{Ansi.RESET} Set Game / Search Map / VIP Link", width=w))
+            print(Ui.row(f"{Ansi.CYAN}[4]{Ansi.RESET} Presence API & Discord Webhook", width=w))
+            print(Ui.row(f"{Ansi.CYAN}[5]{Ansi.RESET} Detection, Cache & Network Settings", width=w))
+            print(Ui.sep(w, title="TOOLS", color=Ansi.CYAN))
+            print(Ui.row(f"{Ansi.BLUE}[6]{Ansi.RESET} Run Diagnostics & Test Launch", width=w))
+            print(Ui.row(f"{Ansi.BLUE}[7]{Ansi.RESET} Update Script from GitHub", width=w))
+            print(Ui.row(f"{Ansi.BLUE}[8]{Ansi.RESET} Root / ADB Mode (No-Root / Emulator)", width=w))
+            print(Ui.row(f"{Ansi.GRAY}[0]{Ansi.RESET} {Ansi.DIM}Exit{Ansi.RESET}", width=w))
+            print(Ui.bottom(w, color=Ansi.CYAN))
 
             try:
-                choice = input("Select [0-8]: ").strip()
+                choice = input(f"\n{Ansi.CYAN}▸ Select [0-8]:{Ansi.RESET} ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -1714,7 +2559,27 @@ def run_diagnostics(cfg: Dict[str, Any]) -> int:
     if not access_ok:
         all_ok = False
 
+    ram_info = get_device_ram_info(shell) if access_ok else None
+    if ram_info is not None:
+        print(
+            f"[OK] Device RAM: {ram_info['available_mb']} / {ram_info['total_mb']} MB free "
+            f"({ram_info['used_percent']}% used)"
+        )
+    elif access_ok:
+        print("[SKIP] Device RAM: /proc/meminfo unavailable")
+
     api = RobloxApiClient()
+    net_ok = api.check_internet()
+    print(f"[{'OK' if net_ok else 'WARN'}] Internet connectivity: {'reachable' if net_ok else 'offline/unreachable'}")
+
+    webhook = str(cfg.get("discord_webhook_url", "")).strip()
+    if webhook:
+        ss_state = "ON" if cfg.get("discord_attach_screenshot", True) else "OFF"
+        hb_min = int(cfg.get("discord_heartbeat_minutes", 0) or 0)
+        print(f"[OK] Discord Webhook: configured (screenshot={ss_state}, heartbeat={hb_min}m)")
+    else:
+        print("[SKIP] Discord Webhook: not configured")
+
     accounts = [a for a in normalize_accounts(cfg) if a.get("enabled", True)]
     if not accounts:
         print("[FAIL] No enabled accounts found (enabled=true)")
@@ -1874,9 +2739,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ok_all = False
         return 0 if ok_all else 1
 
-    log_file = str(cfg.get("log_file", "")).strip()
-    log_path = (config_path.parent / log_file) if log_file else None
-    logger = Logger(log_path, echo_stdout=False)
+    logger = _build_logger(config_path, cfg, echo_stdout=False)
     try:
         runner = MultiAccountRunner(config=cfg, shell=shell, api=api, logger=logger)
     except ValueError as exc:
