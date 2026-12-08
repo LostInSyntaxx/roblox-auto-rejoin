@@ -54,7 +54,7 @@ if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/bin" ]; then
   cat > "${PREFIX}/bin/rejoin" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
 if su -c id 2>/dev/null | grep -q "uid=0"; then
-  exec su -c "export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd '${TARGET_DIR}' && python ./rejoin.py \"\$*\""
+  exec su -c "export PATH=/system/bin:/system/xbin:/vendor/bin:\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd '${TARGET_DIR}' && python ./rejoin.py \"\$*\""
 else
   cd "${TARGET_DIR}" && exec python ./rejoin.py "\$@"
 fi
@@ -71,4 +71,4 @@ echo ""
 echo "  rejoin"
 echo ""
 echo "Or with Root explicitly:"
-echo "  su -c \"export PATH=\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd ${TARGET_DIR} && python ./rejoin.py\""
+echo "  su -c \"export PATH=/system/bin:/system/xbin:/vendor/bin:\$PATH:/data/data/com.termux/files/usr/bin && export TERM=xterm-256color && cd ${TARGET_DIR} && python ./rejoin.py\""

@@ -549,6 +549,7 @@ class RobloxClientMonitor:
         self._last_log_lines: int = 0
         self._last_screen_hash: Optional[str] = None
         self._last_screen_change_at: Optional[float] = None
+        self.last_launch_error: str = ""
 
     def _log(self, message: str, level: str = "INFO") -> None:
         if self.logger is not None:
@@ -701,6 +702,7 @@ class RobloxClientMonitor:
     def relaunch(self, reason: str) -> bool:
         pkg_q = shlex.quote(self.package_name)
         uri_q = shlex.quote(self.launch_uri)
+        comp_q = shlex.quote(f"{self.package_name}/com.roblox.client.ActivityProtocolLaunch")
 
         self._log(f"Restarting Roblox ({reason})...")
         self.shell.run(f"am force-stop {pkg_q}")
@@ -710,26 +712,39 @@ class RobloxClientMonitor:
 
         self.shell.run("input keyevent KEYCODE_WAKEUP")
 
-        cmd_with_pkg = (
-            f"am start -p {pkg_q} -a android.intent.action.VIEW -d {uri_q}"
-        )
-        rc, out, err = self.shell.run(cmd_with_pkg)
-        combined = f"{out}\n{err}"
-        if rc != 0 or "Error:" in combined:
-            self._log(
-                "am start -p failed, retrying without -p...",
-                level="WARN",
+        attempts: List[str] = [
+            f"am start --user 0 -n {comp_q} -a android.intent.action.VIEW -d {uri_q}",
+            f"am start --user 0 -a android.intent.action.VIEW -d {uri_q}",
+        ]
+        alt_uri = _alternate_roblox_uri(self.launch_uri)
+        if alt_uri:
+            attempts.append(
+                f"am start --user 0 -a android.intent.action.VIEW -d {shlex.quote(alt_uri)}"
             )
-            cmd_fallback = f"am start -a android.intent.action.VIEW -d {uri_q}"
-            rc, out, err = self.shell.run(cmd_fallback)
-            combined = f"{out}\n{err}"
+        attempts.append(f"am start -a android.intent.action.VIEW -d {uri_q}")
+        attempts.append(f"monkey -p {pkg_q} -c android.intent.category.LAUNCHER 1")
 
-        ok = rc == 0 and "Error:" not in combined
-        if ok:
-            self._log("Roblox launched successfully")
-        else:
-            self._log(f"Failed to launch Roblox: {combined.strip()}", level="ERROR")
-        return ok
+        last_err = ""
+        last_rc = -1
+        for cmd in attempts:
+            rc, out, err = self.shell.run(cmd)
+            last_rc = rc
+            combined = "\n".join(part for part in (out, err) if part).strip()
+            lower = combined.lower()
+            has_err = any(
+                tok in lower
+                for tok in ("error:", "exception", "unable to resolve", "not found")
+            )
+            if rc == 0 and not has_err:
+                self.last_launch_error = ""
+                self._log("Roblox launched successfully")
+                return True
+            if combined:
+                last_err = combined
+
+        self.last_launch_error = (last_err or f"exit code {last_rc}")[:180]
+        self._log(f"Failed to launch Roblox: {self.last_launch_error}", level="ERROR")
+        return False
 
 
 class AutoRejoinRunner:
@@ -778,12 +793,15 @@ class AutoRejoinRunner:
         if webhook:
             pkg = self.monitor.package_name
             status_txt = "Success" if ok else "Failed"
-            self.api.send_discord_webhook(
-                webhook,
+            msg = (
                 f"**[Roblox Auto Rejoin]** `{pkg}`\n"
                 f"- Reason: {reason}\n"
-                f"- Launch: {status_txt} (Count #{self.rejoin_count})",
+                f"- Launch: {status_txt} (Count #{self.rejoin_count})"
             )
+            err_detail = str(getattr(self.monitor, "last_launch_error", "") or "").strip()
+            if not ok and err_detail:
+                msg += f"\n- Error: `{err_detail}`"
+            self.api.send_discord_webhook(webhook, msg)
         return ok
 
     def check_once(self, now: Optional[float] = None) -> Optional[str]:
@@ -1439,7 +1457,14 @@ class ManagerTUI:
                     print(f"{Ansi.RED}[{acc['package_name']}] Skipped: {exc}{Ansi.RESET}")
                     continue
                 mon = RobloxClientMonitor(shell, acc["package_name"], uri)
-                mon.relaunch("Manual test launch")
+                ok = mon.relaunch("Manual test launch")
+                if ok:
+                    print(f"{Ansi.GREEN}[{acc['package_name']}] Launch OK{Ansi.RESET}")
+                else:
+                    print(
+                        f"{Ansi.RED}[{acc['package_name']}] Launch FAILED: "
+                        f"{mon.last_launch_error or 'unknown error'}{Ansi.RESET}"
+                    )
         self._pause()
 
     def _menu_update_from_github(self) -> None:
@@ -1728,7 +1753,28 @@ def run_diagnostics(cfg: Dict[str, Any]) -> int:
     return 0 if all_ok else 1
 
 
+def _alternate_roblox_uri(uri: str) -> Optional[str]:
+    if uri.lower().startswith("roblox://placeid="):
+        return re.sub(
+            r"^roblox://placeId=",
+            "roblox://experiences/start?placeId=",
+            uri,
+            flags=re.IGNORECASE,
+        )
+    return None
+
+
+def _ensure_android_system_path() -> None:
+    """Ensure /system/bin precedes Termux wrappers (like termux-am) on Android."""
+    if os.path.exists("/system/bin/am"):
+        sys_dirs = "/system/bin:/system/xbin:/vendor/bin"
+        cur = os.environ.get("PATH", "")
+        if not cur.startswith(sys_dirs):
+            os.environ["PATH"] = f"{sys_dirs}:{cur}" if cur else sys_dirs
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _ensure_android_system_path()
     parser = argparse.ArgumentParser(
         description="Roblox Auto Rejoin Manager for Android (Root / Cloud Phone / ADB)"
     )

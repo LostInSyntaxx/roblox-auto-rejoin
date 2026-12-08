@@ -255,13 +255,13 @@ class TestRobloxClientMonitor(unittest.TestCase):
         self.assertIsNotNone(reason2)
         self.assertIn("Connection lost", reason2)
 
-    def test_relaunch_quotes_ampersand_and_retries_without_p(self):
+    def test_relaunch_quotes_ampersand_and_falls_back(self):
         calls = []
 
         def handler(cmd):
             calls.append(cmd)
-            if "am start -p" in cmd:
-                return (1, "", "Error: Activity not started")
+            if "ActivityProtocolLaunch" in cmd:
+                return (1, "", "Error: Activity class does not exist")
             return (0, "Starting: Intent ...", "")
 
         shell = FakeShell(handler)
@@ -275,12 +275,39 @@ class TestRobloxClientMonitor(unittest.TestCase):
         )
         ok = mon.relaunch("test")
         self.assertTrue(ok)
+        self.assertEqual(mon.last_launch_error, "")
         self.assertEqual(calls[0], "am force-stop com.roblox.client")
         self.assertIn("KEYCODE_WAKEUP", calls[1])
+        self.assertNotIn(" -p ", calls[2])
+        self.assertIn("ActivityProtocolLaunch", calls[2])
         self.assertIn(f"'{uri}'", calls[2])
-        self.assertIn("am start -a android.intent.action.VIEW", calls[3])
-        self.assertNotIn(" -p ", calls[3])
+        self.assertIn("am start --user 0 -a android.intent.action.VIEW", calls[3])
         self.assertIn(f"'{uri}'", calls[3])
+
+    def test_relaunch_failure_records_error_and_alternate_uri(self):
+        self.assertEqual(
+            rejoin._alternate_roblox_uri("roblox://placeId=107573139811370"),
+            "roblox://experiences/start?placeId=107573139811370",
+        )
+        shell = FakeShell(lambda cmd: (1, "", "Error: Unable to resolve intent") if cmd.startswith(("am start", "monkey")) else (0, "", ""))
+        mon = rejoin.RobloxClientMonitor(
+            shell,
+            "com.roblox.client",
+            "roblox://placeId=107573139811370",
+            relaunch_delay_seconds=0,
+            sleep_fn=lambda _: None,
+        )
+        ok = mon.relaunch("test")
+        self.assertFalse(ok)
+        self.assertIn("Unable to resolve intent", mon.last_launch_error)
+
+        api = MagicMock()
+        cfg = dict(rejoin.DEFAULT_CONFIG)
+        cfg["discord_webhook_url"] = "https://discord.com/api/webhooks/123/abc"
+        runner = rejoin.AutoRejoinRunner(cfg, mon, api, sleep_fn=lambda _: None)
+        runner.trigger_rejoin("Crash", now=10.0)
+        sent_msg = api.send_discord_webhook.call_args[0][1]
+        self.assertIn("Unable to resolve intent", sent_msg)
 
 
 class TestAutoRejoinRunner(unittest.TestCase):
