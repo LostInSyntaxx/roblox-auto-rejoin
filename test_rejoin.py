@@ -457,6 +457,11 @@ class TestMultiAccountRunner(unittest.TestCase):
         self.assertIn("LIVE DASHBOARD", dashboard)
         self.assertIn("com.roblox.client", dashboard)
         self.assertIn("com.roblox.clien1", dashboard)
+        self.assertIn("ACTIVITY", dashboard)
+        self.assertTrue(len(multi.activity_log) >= 3)
+        expected_w = rejoin.Ui.width()
+        for line in dashboard.splitlines():
+            self.assertEqual(rejoin.Ui.visible_len(line), expected_w)
 
 
 class TestVSPhoneFeatures(unittest.TestCase):
@@ -699,16 +704,42 @@ class TestVSPhoneFeatures(unittest.TestCase):
             self.assertFalse(Path(f"{log_path}.3").exists())
 
     def test_ui_box_alignment_and_progress_bar(self):
-        w = 50
-        lines = [
-            rejoin.Ui.top(w, title="● LIVE DASHBOARD"),
-            rejoin.Ui.row(f"{rejoin.Ansi.GREEN}Hello{rejoin.Ansi.RESET} world", width=w),
-            rejoin.Ui.kv_row("Target", "https://www.roblox.com/games/1234567890/very-long-name-here", width=w),
-            rejoin.Ui.sep(w, title="STATUS"),
-            rejoin.Ui.bottom(w),
-        ]
-        for line in lines:
-            self.assertEqual(rejoin.Ui.visible_len(line), w)
+        for w in (46, 50, 64):
+            lines = [
+                rejoin.Ui.top(w, title="● LIVE DASHBOARD"),
+                rejoin.Ui.row(f"{rejoin.Ansi.GREEN}Hello{rejoin.Ansi.RESET} world", width=w),
+                rejoin.Ui.split_row(
+                    f"{rejoin.Ansi.NEON_CYAN}com.roblox.client{rejoin.Ansi.RESET} (VeryLongAccountNameHere)",
+                    rejoin.Ui.status_pill("ok", "● IN-GAME"),
+                    width=w,
+                ),
+                rejoin.Ui.menu_item(
+                    "1",
+                    "Start Auto Rejoin Dashboard",
+                    right_hint=rejoin.Ui.status_pill("ok", "LIVE"),
+                    width=w,
+                    highlight=True,
+                ),
+                rejoin.Ui.kv_row("Target", "https://www.roblox.com/games/1234567890/very-long-name-here", width=w),
+                rejoin.Ui.sep(w, title="STATUS"),
+                rejoin.Ui.soft_sep(w),
+                rejoin.Ui.bottom(w),
+            ]
+            for line in lines:
+                self.assertEqual(rejoin.Ui.visible_len(line), w)
+
+        colored = f"{rejoin.Ansi.NEON_CYAN}abcdefghijklmno{rejoin.Ansi.RESET}"
+        trunc = rejoin.Ui.truncate(colored, 8)
+        self.assertEqual(rejoin.Ui.visible_len(trunc), 8)
+        self.assertIn(rejoin.Ansi.NEON_CYAN, trunc)
+        self.assertTrue(trunc.endswith(rejoin.Ansi.RESET))
+
+        self.assertEqual(rejoin._format_target_summary("2753915549"), "Blox Fruits (2753915549)")
+        self.assertEqual(
+            rejoin._format_target_summary("2753915549", "https://www.roblox.com/share?code=abc&type=Server"),
+            "Blox Fruits [VIP]",
+        )
+        self.assertEqual(rejoin._format_target_summary("", ""), "Not configured")
 
         bar = rejoin.Ui.progress_bar(50, bars=10, use_ansi=False)
         self.assertEqual(bar, "█████░░░░░")

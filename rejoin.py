@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -115,11 +116,13 @@ DISCONNECT_LOG_PATTERNS: List[Tuple[str, re.Pattern]] = [
 
 
 class Ansi:
-    """ANSI escape helpers for Termux TUI."""
+    """256-color Modern Neon Dark ANSI palette for Termux TUI."""
 
     RESET = "\033[0m"
     BOLD = "\033[1m"
     DIM = "\033[2m"
+
+    # Legacy 16-color tokens (kept for compatibility)
     RED = "\033[91m"
     GREEN = "\033[92m"
     YELLOW = "\033[93m"
@@ -129,16 +132,77 @@ class Ansi:
     WHITE = "\033[97m"
     GRAY = "\033[90m"
 
+    # Modern Neon Dark 256-color foreground palette
+    NEON_CYAN = "\033[38;5;51m"
+    NEON_TEAL = "\033[38;5;44m"
+    NEON_VIOLET = "\033[38;5;141m"
+    NEON_PINK = "\033[38;5;207m"
+    NEON_GREEN = "\033[38;5;48m"
+    NEON_AMBER = "\033[38;5;220m"
+    NEON_CORAL = "\033[38;5;203m"
+    NEON_BLUE = "\033[38;5;75m"
+    TEXT = "\033[38;5;255m"
+    MUTED = "\033[38;5;245m"
+    SUBTLE = "\033[38;5;240m"
 
-_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+    # Subtle dark pill backgrounds
+    BG_CYAN = "\033[48;5;23m"
+    BG_GREEN = "\033[48;5;22m"
+    BG_VIOLET = "\033[48;5;54m"
+    BG_AMBER = "\033[48;5;58m"
+    BG_RED = "\033[48;5;52m"
+    BG_DARK = "\033[48;5;235m"
+    BG_BLUE = "\033[48;5;24m"
+
+
+_ANSI_RE = re.compile(r"\033\[[0-9;]*[A-Za-z]")
+
+
+def _enable_windows_ansi() -> None:
+    """Enable ANSI VT escape sequences on Windows terminals when available."""
+    if os.name == "nt":
+        try:
+            os.system("")
+        except OSError:
+            pass
+
+
+def _lookup_game_name(place_id: Any) -> str:
+    pid = str(place_id or "").strip()
+    if not pid:
+        return ""
+    for name, known_pid in POPULAR_GAMES:
+        if known_pid == pid:
+            return name
+    return ""
+
+
+def _format_target_summary(place_id: Any, private_server_url: str = "") -> str:
+    pid = str(place_id or "").strip()
+    vip = str(private_server_url or "").strip()
+    game_name = _lookup_game_name(pid)
+    if vip:
+        if game_name:
+            return f"{game_name} [VIP]"
+        if pid:
+            return f"Place {pid} [VIP]"
+        if "share?" in vip:
+            return "Private Server (Share Link)"
+        return vip
+    if game_name:
+        return f"{game_name} ({pid})"
+    if pid:
+        return f"Place #{pid}"
+    return "Not configured"
 
 
 class Ui:
-    """Rounded Unicode box-drawing & progress-bar renderer for Termux TUI."""
+    """Modern Neon Dark Unicode box-drawing & component renderer for Termux TUI."""
 
-    DEFAULT_WIDTH = 52
+    DEFAULT_WIDTH = 56
     MIN_WIDTH = 46
-    MAX_WIDTH = 64
+    MAX_WIDTH = 72
+    SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
     @classmethod
     def width(cls) -> int:
@@ -152,23 +216,94 @@ class Ui:
     def strip_ansi(text: str) -> str:
         return _ANSI_RE.sub("", text)
 
+    @staticmethod
+    def _char_width(ch: str) -> int:
+        if not ch:
+            return 0
+        if unicodedata.combining(ch):
+            return 0
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me", "Cf"):
+            return 0
+        eaw = unicodedata.east_asian_width(ch)
+        if eaw in ("W", "F"):
+            return 2
+        return 1
+
     @classmethod
     def visible_len(cls, text: str) -> int:
-        return len(cls.strip_ansi(text))
+        plain = cls.strip_ansi(text)
+        return sum(cls._char_width(ch) for ch in plain)
 
     @classmethod
     def truncate(cls, text: str, max_len: int) -> str:
+        """ANSI-aware display-width truncation that preserves colors."""
         if max_len <= 0:
             return ""
         if cls.visible_len(text) <= max_len:
             return text
-        plain = cls.strip_ansi(text)
-        if max_len <= 1:
-            return plain[:max_len]
-        return plain[: max_len - 1] + "…"
+        if max_len == 1:
+            return "…"
+
+        target = max_len - 1
+        out: List[str] = []
+        used = 0
+        has_ansi = False
+        pos = 0
+        n = len(text)
+        while pos < n:
+            m = _ANSI_RE.match(text, pos)
+            if m:
+                out.append(m.group(0))
+                has_ansi = True
+                pos = m.end()
+                continue
+            ch = text[pos]
+            cw = cls._char_width(ch)
+            if used + cw > target:
+                break
+            out.append(ch)
+            used += cw
+            pos += 1
+        out.append("…")
+        if has_ansi:
+            out.append(Ansi.RESET)
+        return "".join(out)
+
+    @staticmethod
+    def badge(text: str, fg: str = Ansi.TEXT, bg: str = Ansi.BG_DARK, bold: bool = True) -> str:
+        weight = Ansi.BOLD if bold else ""
+        return f"{bg}{weight}{fg} {text} {Ansi.RESET}"
 
     @classmethod
-    def top(cls, width: Optional[int] = None, title: str = "", color: str = Ansi.CYAN) -> str:
+    def toggle_badge(cls, enabled: bool, on_text: str = "● ON", off_text: str = "○ OFF") -> str:
+        if enabled:
+            return cls.badge(on_text, fg=Ansi.NEON_GREEN, bg=Ansi.BG_GREEN, bold=True)
+        return cls.badge(off_text, fg=Ansi.MUTED, bg=Ansi.BG_DARK, bold=False)
+
+    @classmethod
+    def status_pill(cls, kind: str, label: str) -> str:
+        palette = {
+            "ok": (Ansi.NEON_GREEN, Ansi.BG_GREEN),
+            "pass": (Ansi.NEON_GREEN, Ansi.BG_GREEN),
+            "warn": (Ansi.NEON_AMBER, Ansi.BG_AMBER),
+            "err": (Ansi.NEON_CORAL, Ansi.BG_RED),
+            "fail": (Ansi.NEON_CORAL, Ansi.BG_RED),
+            "info": (Ansi.NEON_CYAN, Ansi.BG_CYAN),
+            "accent": (Ansi.NEON_VIOLET, Ansi.BG_VIOLET),
+            "muted": (Ansi.MUTED, Ansi.BG_DARK),
+        }
+        fg, bg = palette.get(kind, (Ansi.TEXT, Ansi.BG_DARK))
+        return cls.badge(label, fg=fg, bg=bg, bold=(kind != "muted"))
+
+    @classmethod
+    def top(
+        cls,
+        width: Optional[int] = None,
+        title: str = "",
+        color: str = Ansi.NEON_CYAN,
+        title_color: str = Ansi.TEXT,
+    ) -> str:
         w = cls.width() if width is None else width
         inner = w - 2
         if not title:
@@ -182,28 +317,46 @@ class Ui:
         right = max(0, inner - left - vis)
         return (
             f"{color}╭{'─' * left}{Ansi.RESET}"
-            f"{Ansi.BOLD}{Ansi.WHITE}{label}{Ansi.RESET}"
+            f"{Ansi.BOLD}{title_color}{label}{Ansi.RESET}"
             f"{color}{'─' * right}╮{Ansi.RESET}"
         )
 
     @classmethod
-    def sep(cls, width: Optional[int] = None, title: str = "", color: str = Ansi.GRAY) -> str:
+    def sep(
+        cls,
+        width: Optional[int] = None,
+        title: str = "",
+        color: str = Ansi.SUBTLE,
+        title_color: str = Ansi.NEON_VIOLET,
+        border_color: Optional[str] = None,
+    ) -> str:
         w = cls.width() if width is None else width
         inner = w - 2
+        edge_col = color if border_color is None else border_color
         if not title:
-            return f"{color}├{'─' * inner}┤{Ansi.RESET}"
+            return f"{edge_col}├{color}{'─' * inner}{edge_col}┤{Ansi.RESET}"
         label = f" {title} "
         vis = cls.visible_len(label)
+        if vis >= inner - 2:
+            label = f" {cls.truncate(title, max(1, inner - 4))} "
+            vis = cls.visible_len(label)
         left = 2
         right = max(0, inner - left - vis)
         return (
-            f"{color}├{'─' * left}{Ansi.RESET}"
-            f"{Ansi.BOLD}{Ansi.CYAN}{label}{Ansi.RESET}"
-            f"{color}{'─' * right}┤{Ansi.RESET}"
+            f"{edge_col}├{color}{'─' * left}{Ansi.RESET}"
+            f"{Ansi.BOLD}{title_color}{label}{Ansi.RESET}"
+            f"{color}{'─' * right}{edge_col}┤{Ansi.RESET}"
         )
 
     @classmethod
-    def bottom(cls, width: Optional[int] = None, color: str = Ansi.CYAN) -> str:
+    def soft_sep(cls, width: Optional[int] = None, border_color: str = Ansi.NEON_CYAN) -> str:
+        w = cls.width() if width is None else width
+        inner = w - 2
+        dashes = "".join("─" if i % 2 == 0 else " " for i in range(inner))
+        return f"{border_color}├{Ansi.SUBTLE}{dashes}{border_color}┤{Ansi.RESET}"
+
+    @classmethod
+    def bottom(cls, width: Optional[int] = None, color: str = Ansi.NEON_CYAN) -> str:
         w = cls.width() if width is None else width
         return f"{color}╰{'─' * (w - 2)}╯{Ansi.RESET}"
 
@@ -212,7 +365,7 @@ class Ui:
         cls,
         content: str = "",
         width: Optional[int] = None,
-        border_color: str = Ansi.CYAN,
+        border_color: str = Ansi.NEON_CYAN,
         align: str = "left",
     ) -> str:
         w = cls.width() if width is None else width
@@ -226,8 +379,33 @@ class Ui:
             left_pad = pad // 2
             right_pad = pad - left_pad
             body = f"{' ' * left_pad}{content}{' ' * right_pad}"
+        elif align == "right":
+            body = f"{' ' * pad}{content}"
         else:
             body = f"{content}{' ' * pad}"
+        return f"{border_color}│{Ansi.RESET} {body} {border_color}│{Ansi.RESET}"
+
+    @classmethod
+    def split_row(
+        cls,
+        left: str,
+        right: str = "",
+        width: Optional[int] = None,
+        border_color: str = Ansi.NEON_CYAN,
+        min_gap: int = 1,
+    ) -> str:
+        w = cls.width() if width is None else width
+        inner = w - 4
+        if not right:
+            return cls.row(left, width=w, border_color=border_color)
+        r_vis = cls.visible_len(right)
+        if r_vis >= inner - min_gap:
+            return cls.row(cls.truncate(right, inner), width=w, border_color=border_color)
+        max_left = inner - r_vis - min_gap
+        left_fit = cls.truncate(left, max_left)
+        l_vis = cls.visible_len(left_fit)
+        gap = inner - l_vis - r_vis
+        body = f"{left_fit}{' ' * gap}{right}"
         return f"{border_color}│{Ansi.RESET} {body} {border_color}│{Ansi.RESET}"
 
     @classmethod
@@ -235,26 +413,46 @@ class Ui:
         cls,
         key: str,
         value: str,
-        key_width: int = 8,
+        key_width: int = 9,
         width: Optional[int] = None,
-        border_color: str = Ansi.CYAN,
+        border_color: str = Ansi.NEON_CYAN,
     ) -> str:
         w = cls.width() if width is None else width
         inner = w - 4
         max_val = max(4, inner - key_width - 3)
         val_fit = cls.truncate(value, max_val)
         return cls.row(
-            f"{Ansi.GRAY}{key:<{key_width}}{Ansi.RESET} {Ansi.DIM}│{Ansi.RESET} {val_fit}",
+            f"{Ansi.MUTED}{key:<{key_width}}{Ansi.RESET} {Ansi.SUBTLE}│{Ansi.RESET} {val_fit}",
             width=w,
             border_color=border_color,
         )
+
+    @classmethod
+    def menu_item(
+        cls,
+        key: str,
+        label: str,
+        right_hint: str = "",
+        accent: str = Ansi.NEON_CYAN,
+        width: Optional[int] = None,
+        border_color: str = Ansi.NEON_CYAN,
+        highlight: bool = False,
+    ) -> str:
+        if highlight:
+            keycap = f"{Ansi.BG_GREEN}{Ansi.BOLD}{Ansi.NEON_GREEN} {key} {Ansi.RESET}"
+            title = f"{Ansi.BOLD}{Ansi.NEON_GREEN}{label}{Ansi.RESET}"
+        else:
+            keycap = f"{Ansi.BG_DARK}{Ansi.BOLD}{accent} {key} {Ansi.RESET}"
+            title = f"{Ansi.TEXT}{label}{Ansi.RESET}"
+        left = f"{keycap} {title}"
+        return cls.split_row(left, right_hint, width=width, border_color=border_color)
 
     @staticmethod
     def progress_bar(
         percent: int,
         bars: int = 10,
-        fill_color: str = Ansi.GREEN,
-        empty_color: str = Ansi.GRAY,
+        fill_color: str = Ansi.NEON_GREEN,
+        empty_color: str = Ansi.SUBTLE,
         use_ansi: bool = True,
     ) -> str:
         pct = max(0, min(100, int(percent)))
@@ -265,14 +463,60 @@ class Ui:
         return f"{fill_color}{'█' * filled}{empty_color}{'░' * empty}{Ansi.RESET}"
 
     @classmethod
-    def section_header(cls, title: str, subtitle: str = "") -> str:
-        w = cls.width()
-        lines = [cls.top(w, color=Ansi.CYAN)]
-        lines.append(cls.row(f"{Ansi.BOLD}{Ansi.WHITE}◆ {title}{Ansi.RESET}", width=w, align="center"))
+    def section_header(
+        cls,
+        title: str,
+        subtitle: str = "",
+        right_badge: str = "",
+        width: Optional[int] = None,
+        border_color: str = Ansi.NEON_CYAN,
+    ) -> str:
+        w = cls.width() if width is None else width
+        lines = [cls.top(w, color=border_color)]
+        if right_badge:
+            lines.append(
+                cls.split_row(
+                    f"{Ansi.BOLD}{Ansi.NEON_CYAN}◆ {Ansi.TEXT}{title}{Ansi.RESET}",
+                    right_badge,
+                    width=w,
+                    border_color=border_color,
+                )
+            )
+        else:
+            lines.append(
+                cls.row(
+                    f"{Ansi.BOLD}{Ansi.NEON_CYAN}◆ {Ansi.TEXT}{title} {Ansi.NEON_CYAN}◆{Ansi.RESET}",
+                    width=w,
+                    border_color=border_color,
+                    align="center",
+                )
+            )
         if subtitle:
-            lines.append(cls.row(f"{Ansi.DIM}{subtitle}{Ansi.RESET}", width=w, align="center"))
-        lines.append(cls.bottom(w, color=Ansi.CYAN))
+            lines.append(
+                cls.row(
+                    f"{Ansi.MUTED}{subtitle}{Ansi.RESET}",
+                    width=w,
+                    border_color=border_color,
+                    align="left" if right_badge else "center",
+                )
+            )
+        lines.append(cls.bottom(w, color=border_color))
         return "\n".join(lines)
+
+    @staticmethod
+    def feedback(kind: str, message: str) -> str:
+        icons = {
+            "ok": (Ansi.NEON_GREEN, "✔"),
+            "warn": (Ansi.NEON_AMBER, "▲"),
+            "err": (Ansi.NEON_CORAL, "✖"),
+            "info": (Ansi.NEON_CYAN, "◆"),
+        }
+        col, icon = icons.get(kind, (Ansi.TEXT, "•"))
+        return f"  {Ansi.BOLD}{col}{icon}{Ansi.RESET} {col}{message}{Ansi.RESET}"
+
+    @staticmethod
+    def prompt_str(label: str) -> str:
+        return f"\n{Ansi.NEON_CYAN}╰▸{Ansi.RESET} {Ansi.BOLD}{Ansi.TEXT}{label}{Ansi.RESET} "
 
 
 def _extract_place_id_from_url(url: str) -> str:
@@ -1689,6 +1933,9 @@ class MultiAccountRunner:
         self.entries: List[Dict[str, Any]] = []
         self.last_heartbeat_at: Optional[float] = None
         self.last_ram_info: Optional[Dict[str, int]] = None
+        self.started_at: float = self.clock_fn()
+        self._tick: int = 0
+        self.activity_log: List[Tuple[str, str, str]] = []
 
         accounts = [acc for acc in normalize_accounts(config) if acc.get("enabled", True)]
         if not accounts:
@@ -1829,32 +2076,52 @@ class MultiAccountRunner:
             image_bytes=screenshot_bytes,
         )
 
+    def _record_activity(self, level: str, message: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.activity_log.append((stamp, level, message))
+        if len(self.activity_log) > 6:
+            self.activity_log = self.activity_log[-6:]
+
     def check_once_all(self, now: Optional[float] = None) -> Dict[str, Optional[str]]:
         ts = self.clock_fn() if now is None else now
+        self._tick += 1
         self.last_ram_info = get_device_ram_info(self.shell)
         results: Dict[str, Optional[str]] = {}
         for entry in self.entries:
             pkg = entry["account"]["package_name"]
+            label = entry["account"].get("label") or pkg.split(".")[-1]
             runner: AutoRejoinRunner = entry["runner"]
+            was_net_ok = runner.network_ok
             reason = runner.check_once(now=ts, ram_info=self.last_ram_info)
             if reason:
                 entry["last_event"] = reason
+                lvl = "info" if reason == "Initial launch" else "warn"
+                self._record_activity(lvl, f"{label}: {reason}")
             elif runner.last_status_note:
                 entry["last_event"] = runner.last_status_note
+                if was_net_ok and not runner.network_ok:
+                    self._record_activity("err", f"{label}: Network offline")
+            elif not was_net_ok and runner.network_ok:
+                self._record_activity("ok", f"{label}: Network restored")
             results[pkg] = reason
-        self.maybe_send_heartbeat(now=ts)
+        if self.maybe_send_heartbeat(now=ts):
+            self._record_activity("ok", "Discord heartbeat sent")
         return results
 
     @staticmethod
     def _format_presence(runner: AutoRejoinRunner) -> str:
+        if not runner.network_ok:
+            return Ui.status_pill("err", "✖ OFFLINE")
         uid = int(runner.config.get("user_id", 0) or 0)
         if uid <= 0:
-            return f"{Ansi.CYAN}● Process/Log{Ansi.RESET}"
+            if runner.last_launch_at is None:
+                return Ui.status_pill("muted", "◐ WAITING")
+            return Ui.status_pill("info", "● ACTIVE")
         if runner.last_presence == 2:
-            return f"{Ansi.GREEN}● InGame{Ansi.RESET}"
+            return Ui.status_pill("ok", "● IN-GAME")
         if runner.last_presence is None:
-            return f"{Ansi.DIM}◐ Pending{Ansi.RESET}"
-        return f"{Ansi.YELLOW}▲ Code={runner.last_presence}{Ansi.RESET}"
+            return Ui.status_pill("accent", "◐ PENDING")
+        return Ui.status_pill("warn", f"▲ CODE={runner.last_presence}")
 
     def _format_ram_line(self, ram_info: Optional[Dict[str, int]]) -> Optional[str]:
         if ram_info is None:
@@ -1864,46 +2131,91 @@ class MultiAccountRunner:
         pct = ram_info["used_percent"]
         low_thresh = int(self.config.get("low_ram_threshold_mb", 300) or 0)
         if low_thresh > 0 and avail < low_thresh:
-            color = Ansi.RED
+            color = Ansi.NEON_CORAL
         elif avail < max(500, low_thresh * 2):
-            color = Ansi.YELLOW
+            color = Ansi.NEON_AMBER
         else:
-            color = Ansi.GREEN
-        bar = Ui.progress_bar(pct, bars=10, fill_color=color)
-        return f"RAM [{bar}] {color}{pct}%{Ansi.RESET} {Ansi.DIM}({avail}/{total} MB free){Ansi.RESET}"
+            color = Ansi.NEON_GREEN
+        bar = Ui.progress_bar(pct, bars=10, fill_color=color, empty_color=Ansi.SUBTLE)
+        return (
+            f"{Ansi.MUTED}RAM{Ansi.RESET} [{bar}] "
+            f"{Ansi.BOLD}{color}{pct:>3}%{Ansi.RESET} "
+            f"{Ansi.MUTED}({avail}/{total} MB free){Ansi.RESET}"
+        )
+
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        sec = max(0, int(seconds))
+        hours, rem = divmod(sec, 3600)
+        mins, rem_sec = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}h{mins:02d}m"
+        return f"{mins}m{rem_sec:02d}s"
 
     def render_dashboard(self, now: Optional[float] = None) -> str:
         ts = self.clock_fn() if now is None else now
         now_str = datetime.now().strftime("%H:%M:%S")
         w = Ui.width()
+        spinner = Ui.SPINNER_FRAMES[self._tick % len(Ui.SPINNER_FRAMES)]
+        session_up = self._format_elapsed(ts - self.started_at)
+
         any_net_offline = any(not e["runner"].network_ok for e in self.entries)
         net_badge = (
-            f"{Ansi.RED}✗ OFFLINE{Ansi.RESET}"
+            Ui.status_pill("err", "✖ OFF")
             if any_net_offline
-            else f"{Ansi.GREEN}● OK{Ansi.RESET}"
+            else Ui.status_pill("ok", "● OK")
         )
         mode_str = str(self.config.get("mode", "root")).upper()
+        mode_pill = Ui.badge(mode_str, fg=Ansi.NEON_CYAN, bg=Ansi.BG_CYAN, bold=True)
         ram_info = (
             self.last_ram_info
             if self.last_ram_info is not None
             else get_device_ram_info(self.shell)
         )
 
+        total_rejoins = sum(e["runner"].rejoin_count for e in self.entries)
+        total_caches = sum(e["runner"].cache_clear_count for e in self.entries)
+        interval_sec = int(float(self.config.get("check_interval_seconds", 15) or 15))
+
         lines = [
-            Ui.top(w, title="● ROBLOX AUTO REJOIN | LIVE DASHBOARD", color=Ansi.CYAN),
-            Ui.row(
-                f"{Ansi.GRAY}Time:{Ansi.RESET} {Ansi.WHITE}{now_str}{Ansi.RESET}  "
-                f"{Ansi.GRAY}Mode:{Ansi.RESET} {Ansi.CYAN}{mode_str}{Ansi.RESET}  "
-                f"{Ansi.GRAY}Apps:{Ansi.RESET} {Ansi.WHITE}{len(self.entries)}{Ansi.RESET}  "
-                f"{Ansi.GRAY}Net:{Ansi.RESET} {net_badge}",
+            Ui.top(
+                w,
+                title="● ROBLOX AUTO REJOIN | LIVE DASHBOARD",
+                color=Ansi.NEON_CYAN,
+                title_color=Ansi.NEON_CYAN,
+            ),
+            Ui.split_row(
+                f"{Ansi.NEON_GREEN}{spinner}{Ansi.RESET} {Ansi.BOLD}{Ansi.TEXT}{now_str}{Ansi.RESET} "
+                f"{Ansi.SUBTLE}│{Ansi.RESET} {Ansi.MUTED}Up {Ansi.TEXT}{session_up}{Ansi.RESET}",
+                f"{mode_pill} {Ansi.MUTED}Net:{Ansi.RESET}{net_badge}",
                 width=w,
             ),
         ]
+
         ram_line = self._format_ram_line(ram_info)
         if ram_line:
             lines.append(Ui.row(ram_line, width=w))
 
-        lines.append(Ui.sep(w, title="MONITORS", color=Ansi.CYAN))
+        summary_left = (
+            f"{Ansi.MUTED}Apps:{Ansi.RESET} {Ansi.BOLD}{Ansi.TEXT}{len(self.entries)}{Ansi.RESET}  "
+            f"{Ansi.MUTED}↻ Rejoins:{Ansi.RESET} {Ansi.BOLD}{Ansi.NEON_AMBER}{total_rejoins}{Ansi.RESET}"
+        )
+        if total_caches > 0:
+            summary_left += (
+                f"  {Ansi.MUTED}Cache:{Ansi.RESET} {Ansi.NEON_CYAN}{total_caches}{Ansi.RESET}"
+            )
+        summary_right = f"{Ansi.MUTED}Every {Ansi.NEON_TEAL}{interval_sec}s{Ansi.RESET}"
+        lines.append(Ui.split_row(summary_left, summary_right, width=w))
+
+        lines.append(
+            Ui.sep(
+                w,
+                title=f"MONITORS ({len(self.entries)})",
+                color=Ansi.SUBTLE,
+                title_color=Ansi.NEON_VIOLET,
+                border_color=Ansi.NEON_CYAN,
+            )
+        )
 
         for idx, entry in enumerate(self.entries):
             acc = entry["account"]
@@ -1911,47 +2223,99 @@ class MultiAccountRunner:
             pkg = acc["package_name"]
             label = acc.get("username") or acc.get("label") or "-"
             uptime_str = self._format_uptime(runner, ts)
-            status_str = self._format_presence(runner)
+            status_pill = self._format_presence(runner)
             event_str = runner.last_status_note or entry["last_event"]
-            event_color = Ansi.RED if not runner.network_ok else Ansi.DIM
+            target_short = _format_target_summary(
+                acc.get("place_id", ""), acc.get("private_server_url", "")
+            )
+
+            if not runner.network_ok:
+                event_color = Ansi.NEON_CORAL
+            elif runner.low_ram_strikes > 0 or runner.pending_rejoin_reason:
+                event_color = Ansi.NEON_AMBER
+            else:
+                event_color = Ansi.MUTED
 
             lines.append(
-                Ui.row(
-                    f"{Ansi.BOLD}{Ansi.WHITE}{pkg}{Ansi.RESET} "
-                    f"{Ansi.GRAY}({label}){Ansi.RESET}  {status_str}",
+                Ui.split_row(
+                    f"{Ansi.NEON_CYAN}▸{Ansi.RESET} {Ansi.BOLD}{Ansi.TEXT}{pkg}{Ansi.RESET} "
+                    f"{Ansi.NEON_VIOLET}({label}){Ansi.RESET}",
+                    status_pill,
                     width=w,
                 )
             )
-            stats_line = (
-                f"  {Ansi.GRAY}Uptime:{Ansi.RESET} {Ansi.WHITE}{uptime_str}{Ansi.RESET}  "
-                f"{Ansi.GRAY}↻ Rejoins:{Ansi.RESET} {Ansi.YELLOW}{runner.rejoin_count}{Ansi.RESET}"
+            stats_left = (
+                f"  {Ansi.MUTED}Up:{Ansi.RESET} {Ansi.TEXT}{uptime_str}{Ansi.RESET}  "
+                f"{Ansi.MUTED}↻{Ansi.RESET} {Ansi.NEON_AMBER}{runner.rejoin_count}{Ansi.RESET}"
             )
             if runner.cache_clear_count > 0:
-                stats_line += (
-                    f"  {Ansi.GRAY}Cache:{Ansi.RESET} {Ansi.CYAN}{runner.cache_clear_count}{Ansi.RESET}"
+                stats_left += (
+                    f"  {Ansi.MUTED}Cache:{Ansi.RESET} {Ansi.NEON_CYAN}{runner.cache_clear_count}{Ansi.RESET}"
                 )
-            lines.append(Ui.row(stats_line, width=w))
+            if runner.low_ram_strikes > 0:
+                stats_left += (
+                    f"  {Ansi.NEON_CORAL}RAM!{runner.low_ram_strikes}{Ansi.RESET}"
+                )
+            lines.append(
+                Ui.split_row(
+                    stats_left,
+                    f"{Ansi.MUTED}{target_short}{Ansi.RESET}",
+                    width=w,
+                )
+            )
             lines.append(Ui.row(f"  {event_color}↳ {event_str}{Ansi.RESET}", width=w))
             if idx < len(self.entries) - 1:
-                lines.append(Ui.sep(w, color=Ansi.GRAY))
+                lines.append(Ui.soft_sep(w))
+
+        lines.append(
+            Ui.sep(
+                w,
+                title="ACTIVITY",
+                color=Ansi.SUBTLE,
+                title_color=Ansi.NEON_VIOLET,
+                border_color=Ansi.NEON_CYAN,
+            )
+        )
+        if self.activity_log:
+            dot_colors = {
+                "ok": Ansi.NEON_GREEN,
+                "warn": Ansi.NEON_AMBER,
+                "err": Ansi.NEON_CORAL,
+                "info": Ansi.NEON_CYAN,
+            }
+            for stamp, lvl, msg in self.activity_log[-3:]:
+                dcol = dot_colors.get(lvl, Ansi.MUTED)
+                lines.append(
+                    Ui.row(
+                        f"{Ansi.SUBTLE}{stamp}{Ansi.RESET} {dcol}●{Ansi.RESET} {Ansi.TEXT}{msg}{Ansi.RESET}",
+                        width=w,
+                    )
+                )
+        else:
+            lines.append(
+                Ui.row(
+                    f"{Ansi.MUTED}◦ Monitoring initialized — awaiting events{Ansi.RESET}",
+                    width=w,
+                )
+            )
 
         hb_min = int(self.config.get("discord_heartbeat_minutes", 0) or 0)
         webhook_set = bool(str(self.config.get("discord_webhook_url", "")).strip())
-        dc_info = (
-            f"Discord: {Ansi.GREEN}ON{Ansi.RESET}"
-            + (f" ({hb_min}m)" if hb_min > 0 else "")
-            if webhook_set
-            else f"Discord: {Ansi.DIM}OFF{Ansi.RESET}"
-        )
-        lines.append(Ui.sep(w, color=Ansi.CYAN))
+        if webhook_set:
+            hb_suffix = f" {Ansi.MUTED}{hb_min}m{Ansi.RESET}" if hb_min > 0 else ""
+            dc_info = f"{Ansi.MUTED}Discord{Ansi.RESET} {Ui.toggle_badge(True, on_text='ON')}{hb_suffix}"
+        else:
+            dc_info = f"{Ansi.MUTED}Discord{Ansi.RESET} {Ui.toggle_badge(False, off_text='OFF')}"
+
+        lines.append(Ui.sep(w, color=Ansi.NEON_CYAN))
         lines.append(
-            Ui.row(
-                f"{Ansi.YELLOW}Ctrl+C{Ansi.RESET} {Ansi.DIM}to stop{Ansi.RESET}  "
-                f"{Ansi.GRAY}•{Ansi.RESET}  {dc_info}",
+            Ui.split_row(
+                f"{Ui.badge('Ctrl+C', fg=Ansi.NEON_AMBER, bg=Ansi.BG_DARK)} {Ansi.MUTED}Stop{Ansi.RESET}",
+                dc_info,
                 width=w,
             )
         )
-        lines.append(Ui.bottom(w, color=Ansi.CYAN))
+        lines.append(Ui.bottom(w, color=Ansi.NEON_CYAN))
         return "\n".join(lines)
 
     def run_dashboard_forever(self) -> None:
@@ -2060,7 +2424,7 @@ def _sync_legacy_fields_from_accounts(cfg: Dict[str, Any]) -> None:
 
 
 class ManagerTUI:
-    """Interactive Rokid-Manager style Termux console UI."""
+    """Modern Neon Dark Termux console UI for Roblox Auto Rejoin."""
 
     def __init__(self, config_path: Path, mode_override: Optional[str] = None) -> None:
         self.config_path = config_path
@@ -2079,11 +2443,18 @@ class ManagerTUI:
         if sys.stdout.isatty():
             print("\033[2J\033[H", end="")
 
+    def _ask(self, prompt: str) -> Optional[str]:
+        try:
+            return input(Ui.prompt_str(prompt)).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+
     def _pause(self, msg: str = "Press Enter to return...") -> None:
         try:
-            input(f"\n{Ansi.DIM}{msg}{Ansi.RESET}")
-        except EOFError:
-            pass
+            input(f"\n  {Ansi.MUTED}▸ {msg}{Ansi.RESET}")
+        except (EOFError, KeyboardInterrupt):
+            print()
 
     def _save(self) -> None:
         _sync_legacy_fields_from_accounts(self.cfg)
@@ -2092,26 +2463,36 @@ class ManagerTUI:
     def _shell(self) -> ShellRunner:
         return ShellRunner(mode=self.cfg.get("mode", "root"), adb_serial=self.cfg.get("adb_serial", ""))
 
-    def _print_banner(self) -> None:
+    @staticmethod
+    def _mask_webhook(url: str) -> str:
+        clean = str(url or "").strip()
+        if not clean:
+            return "Not configured"
+        if len(clean) <= 28:
+            return clean
+        return f"{clean[:22]}…{clean[-6:]}"
+
+    def _print_banner(self) -> Dict[str, Any]:
         w = Ui.width()
         shell = self._shell()
         access_ok, _ = shell.check_access()
         mode_str = str(self.cfg.get("mode", "root")).upper()
-        badge = (
-            f"{Ansi.GREEN}● {mode_str} OK{Ansi.RESET}"
+        access_pill = (
+            Ui.status_pill("ok", f"● {mode_str} OK")
             if access_ok
-            else f"{Ansi.RED}✗ {mode_str} NO ACCESS{Ansi.RESET}"
+            else Ui.status_pill("err", f"✖ {mode_str} ERR")
         )
+
         accounts = normalize_accounts(self.cfg)
-        enabled_count = sum(1 for a in accounts if a.get("enabled", True))
-        first_target = next(
-            (
-                a.get("private_server_url") or a.get("place_id")
-                for a in accounts
-                if a.get("enabled", True) and (a.get("private_server_url") or a.get("place_id"))
-            ),
-            "Not set",
+        enabled_accs = [a for a in accounts if a.get("enabled", True)]
+        enabled_count = len(enabled_accs)
+        first_acc = enabled_accs[0] if enabled_accs else (accounts[0] if accounts else None)
+        target_summary = (
+            _format_target_summary(first_acc.get("place_id", ""), first_acc.get("private_server_url", ""))
+            if first_acc
+            else "Not configured"
         )
+
         ram_info = get_device_ram_info(shell) if access_ok else None
         webhook_set = bool(str(self.cfg.get("discord_webhook_url", "")).strip())
         hb_min = int(self.cfg.get("discord_heartbeat_minutes", 0) or 0)
@@ -2120,58 +2501,80 @@ class ManagerTUI:
             dc_parts = ["SS" if ss_on else "No-SS"]
             if hb_min > 0:
                 dc_parts.append(f"{hb_min}m")
-            discord_str = f"{Ansi.GREEN}● ON{Ansi.RESET} {Ansi.DIM}({' • '.join(dc_parts)}){Ansi.RESET}"
+            discord_str = (
+                f"{Ui.toggle_badge(True, on_text='● ON')} "
+                f"{Ansi.MUTED}({' • '.join(dc_parts)}){Ansi.RESET}"
+            )
         else:
-            discord_str = f"{Ansi.DIM}○ OFF{Ansi.RESET}"
+            discord_str = Ui.toggle_badge(False, off_text="○ OFF")
 
         cache_every = int(self.cfg.get("clear_cache_every_rejoins", 0) or 0)
         net_on = bool(self.cfg.get("enable_network_check", True))
         guard_str = (
-            f"Cache:{Ansi.CYAN}{f'/{cache_every}' if cache_every > 0 else 'OFF'}{Ansi.RESET}  "
-            f"Net:{Ansi.GREEN + 'ON' if net_on else Ansi.DIM + 'OFF'}{Ansi.RESET}"
+            f"{Ansi.MUTED}Cache:{Ansi.NEON_CYAN}{f'/{cache_every}' if cache_every > 0 else 'OFF'}{Ansi.RESET}  "
+            f"{Ansi.MUTED}Net:{Ansi.NEON_GREEN + 'ON' if net_on else Ansi.MUTED + 'OFF'}{Ansi.RESET}"
         )
 
-        print(Ui.top(w, color=Ansi.CYAN))
+        print(Ui.top(w, color=Ansi.NEON_CYAN))
         print(
-            Ui.row(
-                f"{Ansi.BOLD}{Ansi.CYAN}◆ ROBLOX AUTO REJOIN MANAGER ◆{Ansi.RESET}",
+            Ui.split_row(
+                f"{Ansi.BOLD}{Ansi.NEON_CYAN}◆ {Ansi.TEXT}ROBLOX AUTO REJOIN{Ansi.RESET}",
+                access_pill,
                 width=w,
-                align="center",
             )
         )
         print(
             Ui.row(
-                f"{Ansi.DIM}Android Root • VSPhone • Cloud Phone • ADB{Ansi.RESET}",
+                f"{Ansi.MUTED}Modern Neon Manager {Ansi.SUBTLE}•{Ansi.MUTED} Root / VSPhone / ADB{Ansi.RESET}",
                 width=w,
-                align="center",
             )
         )
-        print(Ui.sep(w, title="STATUS", color=Ansi.CYAN))
-        print(Ui.kv_row("Access", badge, width=w))
+        print(
+            Ui.sep(
+                w,
+                title="SYSTEM",
+                color=Ansi.SUBTLE,
+                title_color=Ansi.NEON_VIOLET,
+                border_color=Ansi.NEON_CYAN,
+            )
+        )
         if ram_info is not None:
             avail = ram_info["available_mb"]
             total = ram_info["total_mb"]
             pct = ram_info["used_percent"]
             low_thresh = int(self.cfg.get("low_ram_threshold_mb", 300) or 0)
-            r_col = Ansi.RED if (low_thresh > 0 and avail < low_thresh) else (Ansi.YELLOW if avail < 500 else Ansi.GREEN)
-            bar = Ui.progress_bar(pct, bars=8, fill_color=r_col)
-            ram_val = f"[{bar}] {r_col}{pct}%{Ansi.RESET} {Ansi.DIM}{avail}/{total}MB{Ansi.RESET}"
+            r_col = (
+                Ansi.NEON_CORAL
+                if (low_thresh > 0 and avail < low_thresh)
+                else (Ansi.NEON_AMBER if avail < 500 else Ansi.NEON_GREEN)
+            )
+            bar = Ui.progress_bar(pct, bars=10, fill_color=r_col, empty_color=Ansi.SUBTLE)
+            ram_val = f"[{bar}] {Ansi.BOLD}{r_col}{pct:>3}%{Ansi.RESET} {Ansi.MUTED}{avail}/{total}MB{Ansi.RESET}"
             print(Ui.kv_row("RAM", ram_val, width=w))
         print(
             Ui.kv_row(
                 "Apps",
-                f"{Ansi.GREEN}{enabled_count}/{len(accounts)}{Ansi.RESET} enabled  {Ansi.DIM}•{Ansi.RESET}  {guard_str}",
+                f"{Ansi.BOLD}{Ansi.NEON_GREEN}{enabled_count}/{len(accounts)}{Ansi.RESET} {Ansi.MUTED}active{Ansi.RESET}  {Ansi.SUBTLE}│{Ansi.RESET}  {guard_str}",
                 width=w,
             )
         )
-        print(Ui.kv_row("Target", f"{Ansi.WHITE}{first_target}{Ansi.RESET}", width=w))
+        print(Ui.kv_row("Target", f"{Ansi.TEXT}{target_summary}{Ansi.RESET}", width=w))
         print(Ui.kv_row("Discord", discord_str, width=w))
+
+        return {
+            "enabled_count": enabled_count,
+            "total_count": len(accounts),
+            "target_summary": target_summary,
+            "webhook_set": webhook_set,
+            "mode_str": mode_str,
+        }
 
     def _menu_start_dashboard(self) -> None:
         shell = self._shell()
         access_ok, access_msg = shell.check_access()
         if not access_ok:
-            print(f"{Ansi.RED}[ERROR] {self.cfg.get('mode')} unavailable: {access_msg}{Ansi.RESET}")
+            print()
+            print(Ui.feedback("err", f"{self.cfg.get('mode')} unavailable: {access_msg}"))
             self._pause()
             return
 
@@ -2179,118 +2582,318 @@ class ManagerTUI:
         try:
             runner = MultiAccountRunner(config=self.cfg, shell=shell, api=self.api, logger=logger)
         except ValueError as exc:
-            print(f"{Ansi.RED}[ERROR] Invalid config: {exc}{Ansi.RESET}")
-            print("Please use menu [3] Set Game / Private Server first.")
+            print()
+            print(Ui.feedback("err", f"Invalid config: {exc}"))
+            print(Ui.feedback("info", "Please configure a game via menu [3] first."))
             self._pause()
             return
 
         runner.run_dashboard_forever()
-        self._pause("Stopped Live Dashboard. Press Enter...")
+        self._pause("Stopped Live Dashboard. Press Enter to return...")
 
     def _menu_scan_packages(self) -> None:
-        self._clear()
-        print(Ui.section_header("Scan Roblox / Cloned Packages"))
         shell = self._shell()
-        discovered = scan_roblox_packages(shell)
         accounts = normalize_accounts(self.cfg)
         existing_map = {a["package_name"]: a for a in accounts}
 
-        if discovered:
-            print(f"{Ansi.GREEN}Found {len(discovered)} package(s):{Ansi.RESET}")
-            for pkg in discovered:
+        def _do_scan() -> Tuple[str, str]:
+            found = scan_roblox_packages(shell)
+            added = 0
+            for pkg in found:
                 if pkg not in existing_map:
                     new_entry = dict(DEFAULT_ACCOUNT)
                     new_entry["package_name"] = pkg
                     new_entry["label"] = "Main" if pkg == "com.roblox.client" else pkg.split(".")[-1]
                     accounts.append(new_entry)
                     existing_map[pkg] = new_entry
-        else:
-            print(f"{Ansi.YELLOW}No packages discovered (check Root/ADB access).{Ansi.RESET}")
+                    added += 1
+            if found:
+                suffix = f" (+{added} new)" if added else ""
+                return ("ok", f"Discovered {len(found)} package(s){suffix}")
+            return ("warn", "No packages auto-discovered (check Root/ADB access)")
+
+        flash: Optional[Tuple[str, str]] = _do_scan()
 
         while True:
-            print("\nPackages:")
+            self._clear()
+            w = Ui.width()
+            enabled_cnt = sum(1 for a in accounts if a.get("enabled", True))
+            print(
+                Ui.top(w, title="◆ PACKAGES & CLONES", color=Ansi.NEON_CYAN, title_color=Ansi.NEON_CYAN)
+            )
+            print(
+                Ui.split_row(
+                    f"{Ansi.MUTED}Manage Roblox & cloned apps{Ansi.RESET}",
+                    Ui.status_pill("ok" if enabled_cnt else "warn", f"{enabled_cnt}/{len(accounts)} ON"),
+                    width=w,
+                )
+            )
+            print(
+                Ui.sep(
+                    w,
+                    title="INSTALLED / CONFIGURED",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            if not accounts:
+                print(Ui.row(f"{Ansi.MUTED}No packages configured. Use [n] to add one.{Ansi.RESET}", width=w))
             for idx, acc in enumerate(accounts, start=1):
-                state = f"{Ansi.GREEN}[ON ]{Ansi.RESET}" if acc.get("enabled", True) else f"{Ansi.DIM}[OFF]{Ansi.RESET}"
-                target = acc.get("private_server_url") or acc.get("place_id") or "No game set"
-                print(f"  [{idx}] {state} {acc['package_name']} ({acc.get('label', '-')})")
-                print(f"      -> {str(target)[:40]}")
-            print("\nCmd: <num>=toggle | a=enable all | n=add | 0=save")
-            choice = input("Select: ").strip().lower()
-            if choice in ("0", ""):
+                is_on = bool(acc.get("enabled", True))
+                badge = Ui.toggle_badge(is_on, on_text="ON", off_text="OFF")
+                label = acc.get("label") or "-"
+                target = _format_target_summary(acc.get("place_id", ""), acc.get("private_server_url", ""))
+                keycap = f"{Ansi.BG_DARK}{Ansi.BOLD}{Ansi.NEON_CYAN} {idx} {Ansi.RESET}"
+                pkg_color = Ansi.TEXT if is_on else Ansi.MUTED
+                print(
+                    Ui.split_row(
+                        f"{keycap} {Ansi.BOLD}{pkg_color}{acc['package_name']}{Ansi.RESET} {Ansi.NEON_VIOLET}({label}){Ansi.RESET}",
+                        badge,
+                        width=w,
+                    )
+                )
+                print(Ui.row(f"     {Ansi.MUTED}↳ {target}{Ansi.RESET}", width=w))
+                if idx < len(accounts):
+                    print(Ui.soft_sep(w))
+
+            print(
+                Ui.sep(
+                    w,
+                    title="ACTIONS",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.row(
+                    f"{Ansi.NEON_CYAN}<#>{Ansi.MUTED} Toggle  "
+                    f"{Ansi.NEON_CYAN}[a]{Ansi.MUTED} All ON  "
+                    f"{Ansi.NEON_CYAN}[r]{Ansi.MUTED} Rescan  "
+                    f"{Ansi.NEON_CYAN}[l]{Ansi.MUTED} Rename",
+                    width=w,
+                )
+            )
+            print(
+                Ui.row(
+                    f"{Ansi.NEON_CYAN}[n]{Ansi.MUTED} Add pkg "
+                    f"{Ansi.NEON_CORAL}[d]{Ansi.MUTED} Remove  "
+                    f"{Ansi.NEON_GREEN}[0]{Ansi.MUTED} Save & Back",
+                    width=w,
+                )
+            )
+            print(Ui.bottom(w, color=Ansi.NEON_CYAN))
+
+            if flash:
+                print()
+                print(Ui.feedback(flash[0], flash[1]))
+                flash = None
+
+            raw = self._ask("Action [1-N / a / r / l / n / d / 0]:")
+            if raw is None or raw.lower() in ("0", ""):
                 break
+            choice = raw.lower()
             if choice == "a":
                 for acc in accounts:
                     acc["enabled"] = True
+                flash = ("ok", "Enabled all packages")
+            elif choice == "r":
+                flash = _do_scan()
             elif choice == "n":
-                custom_pkg = input("Package name (e.g. com.roblox.clien1): ").strip()
+                custom_pkg = self._ask("Package name (e.g. com.roblox.clien1):")
                 if custom_pkg and custom_pkg not in existing_map:
                     entry = dict(DEFAULT_ACCOUNT)
                     entry["package_name"] = custom_pkg
                     entry["label"] = custom_pkg.split(".")[-1]
                     accounts.append(entry)
                     existing_map[custom_pkg] = entry
+                    flash = ("ok", f"Added {custom_pkg}")
+                elif custom_pkg in existing_map:
+                    flash = ("warn", f"{custom_pkg} is already in list")
+            elif choice == "l" and accounts:
+                pick = self._ask(f"Package # to rename [1-{len(accounts)}]:")
+                if pick and pick.isdigit() and 1 <= int(pick) <= len(accounts):
+                    acc = accounts[int(pick) - 1]
+                    new_lbl = self._ask(f"New label for {acc['package_name']} (current: {acc.get('label', '')}):")
+                    if new_lbl:
+                        acc["label"] = new_lbl
+                        flash = ("ok", f"Renamed label to '{new_lbl}'")
+            elif choice == "d" and len(accounts) > 1:
+                pick = self._ask(f"Package # to remove [1-{len(accounts)}]:")
+                if pick and pick.isdigit() and 1 <= int(pick) <= len(accounts):
+                    removed = accounts.pop(int(pick) - 1)
+                    existing_map.pop(removed["package_name"], None)
+                    flash = ("warn", f"Removed {removed['package_name']}")
+            elif choice == "d":
+                flash = ("warn", "At least 1 package must remain")
             elif choice.isdigit():
                 pos = int(choice) - 1
                 if 0 <= pos < len(accounts):
                     accounts[pos]["enabled"] = not accounts[pos].get("enabled", True)
+                    state_txt = "ON" if accounts[pos]["enabled"] else "OFF"
+                    flash = ("ok", f"{accounts[pos]['package_name']} -> {state_txt}")
+                else:
+                    flash = ("warn", "Invalid package number")
 
         self.cfg["accounts"] = accounts
         self._save()
-        print(f"{Ansi.GREEN}Saved package list.{Ansi.RESET}")
-        self._pause()
 
     def _search_and_pick_game(self) -> Optional[str]:
-        query = input("Enter game name to search: ").strip()
+        query = self._ask("Search Roblox game by name:")
         if not query:
             return None
-        print("Searching Roblox...")
+        print(Ui.feedback("info", f"Searching Roblox catalog for '{query}'..."))
         results = self.api.search_games(query, limit=10)
         if not results:
-            print(f"{Ansi.YELLOW}No games found or network error.{Ansi.RESET}")
+            print(Ui.feedback("warn", "No games found or network error."))
             return None
 
-        print("\nSearch results:")
+        w = Ui.width()
+        print()
+        print(Ui.top(w, title=f"SEARCH RESULTS ({len(results)})", color=Ansi.NEON_VIOLET, title_color=Ansi.NEON_VIOLET))
         for idx, g in enumerate(results, start=1):
-            players = f"{g['player_count']:,}"
-            print(f"  [{idx}] {g['name']} ({players} playing)")
-            print(f"      Place ID: {g['place_id']}")
-        pick = input("Select number [1-10] (Enter=cancel): ").strip()
-        if pick.isdigit() and 1 <= int(pick) <= len(results):
+            players = f"{g['player_count']:,} playing"
+            print(
+                Ui.menu_item(
+                    str(idx),
+                    g["name"],
+                    right_hint=f"{Ansi.NEON_GREEN}{players}{Ansi.RESET}",
+                    accent=Ansi.NEON_VIOLET,
+                    width=w,
+                    border_color=Ansi.NEON_VIOLET,
+                )
+            )
+            print(
+                Ui.row(
+                    f"     {Ansi.MUTED}Place ID: {Ansi.NEON_CYAN}{g['place_id']}{Ansi.RESET}",
+                    width=w,
+                    border_color=Ansi.NEON_VIOLET,
+                )
+            )
+        print(Ui.bottom(w, color=Ansi.NEON_VIOLET))
+
+        pick = self._ask(f"Select game [1-{len(results)}] (Enter=cancel):")
+        if pick and pick.isdigit() and 1 <= int(pick) <= len(results):
             chosen = results[int(pick) - 1]
-            print(f"{Ansi.GREEN}Selected: {chosen['name']} ({chosen['place_id']}){Ansi.RESET}")
+            print(Ui.feedback("ok", f"Selected: {chosen['name']} ({chosen['place_id']})"))
             return chosen["place_id"]
         return None
 
     def _menu_configure_game(self) -> None:
         self._clear()
-        print(Ui.section_header("Set Game / Private Server"))
+        w = Ui.width()
         accounts = normalize_accounts(self.cfg)
+        print(Ui.top(w, title="◆ GAME & PRIVATE SERVER", color=Ansi.NEON_CYAN, title_color=Ansi.NEON_CYAN))
+        print(Ui.row(f"{Ansi.MUTED}Step 1/2 — Select target package(s){Ansi.RESET}", width=w))
+        print(
+            Ui.sep(
+                w,
+                title="TARGET PACKAGES",
+                color=Ansi.SUBTLE,
+                title_color=Ansi.NEON_VIOLET,
+                border_color=Ansi.NEON_CYAN,
+            )
+        )
+        print(
+            Ui.menu_item(
+                "A",
+                "Apply to ALL packages",
+                right_hint=Ui.status_pill("ok", "RECOMMENDED"),
+                accent=Ansi.NEON_GREEN,
+                width=w,
+                highlight=True,
+            )
+        )
         for idx, acc in enumerate(accounts, start=1):
-            print(f"  [{idx}] {acc['package_name']} ({acc.get('label', '-')})")
-        print("  [A] Apply to all packages (Recommended)")
+            cur_target = _format_target_summary(acc.get("place_id", ""), acc.get("private_server_url", ""))
+            print(
+                Ui.menu_item(
+                    str(idx),
+                    f"{acc['package_name']} ({acc.get('label', '-')})",
+                    right_hint=f"{Ansi.MUTED}{cur_target}{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+        print(Ui.bottom(w, color=Ansi.NEON_CYAN))
 
-        target_choice = input("Target package (Enter=A): ").strip().lower() or "a"
+        target_raw = self._ask("Target package [A / 1-N] (Enter=A):")
+        if target_raw is None:
+            return
+        target_choice = target_raw.lower() or "a"
         selected: List[Dict[str, Any]] = []
         if target_choice == "a":
             selected = accounts
         elif target_choice.isdigit() and 1 <= int(target_choice) <= len(accounts):
             selected = [accounts[int(target_choice) - 1]]
         else:
-            print("Invalid selection.")
+            print(Ui.feedback("warn", "Invalid selection."))
             self._pause()
             return
 
-        print("\nChoose how to set your game:")
-        print("  [S] Search ANY Roblox game by name")
-        print("  [M] Enter Place ID or paste ANY Roblox URL")
-        print("\nPopular presets:")
-        for idx, (name, pid) in enumerate(POPULAR_GAMES, start=1):
-            print(f"  [{idx}] {name} ({pid})")
-
-        raw_choice = (
-            input(f"\nSelect [S / M / 1-{len(POPULAR_GAMES)}] or ID/URL (Enter=1): ").strip()
-            or "1"
+        self._clear()
+        print(Ui.top(w, title="◆ GAME & PRIVATE SERVER", color=Ansi.NEON_CYAN, title_color=Ansi.NEON_CYAN))
+        scope_label = "ALL packages" if len(selected) == len(accounts) else selected[0]["package_name"]
+        print(
+            Ui.split_row(
+                f"{Ansi.MUTED}Step 2/2 — Choose experience{Ansi.RESET}",
+                Ui.badge(scope_label, fg=Ansi.NEON_VIOLET, bg=Ansi.BG_VIOLET),
+                width=w,
+            )
         )
+        print(
+            Ui.sep(
+                w,
+                title="CUSTOM INPUT",
+                color=Ansi.SUBTLE,
+                title_color=Ansi.NEON_VIOLET,
+                border_color=Ansi.NEON_CYAN,
+            )
+        )
+        print(
+            Ui.menu_item(
+                "S",
+                "Live Search ANY Roblox Game",
+                right_hint=f"{Ansi.NEON_CYAN}Catalog API{Ansi.RESET}",
+                accent=Ansi.NEON_VIOLET,
+                width=w,
+            )
+        )
+        print(
+            Ui.menu_item(
+                "M",
+                "Enter Place ID or Paste URL",
+                right_hint=f"{Ansi.MUTED}Game / VIP{Ansi.RESET}",
+                accent=Ansi.NEON_CYAN,
+                width=w,
+            )
+        )
+        print(
+            Ui.sep(
+                w,
+                title="POPULAR PRESETS",
+                color=Ansi.SUBTLE,
+                title_color=Ansi.NEON_VIOLET,
+                border_color=Ansi.NEON_CYAN,
+            )
+        )
+        for idx, (name, pid) in enumerate(POPULAR_GAMES, start=1):
+            print(
+                Ui.menu_item(
+                    f"{idx:>2}",
+                    name,
+                    right_hint=f"{Ansi.MUTED}{pid}{Ansi.RESET}",
+                    accent=Ansi.NEON_TEAL,
+                    width=w,
+                )
+            )
+        print(Ui.bottom(w, color=Ansi.NEON_CYAN))
+
+        raw_ans = self._ask(f"Select [S / M / 1-{len(POPULAR_GAMES)}] or paste ID/URL (Enter=1):")
+        if raw_ans is None:
+            return
+        raw_choice = raw_ans or "1"
         game_choice = raw_choice.lower()
         new_place_id = ""
         new_vip_url = ""
@@ -2301,20 +2904,23 @@ class ManagerTUI:
                 self._pause()
                 return
             new_place_id = picked_pid
-            new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+            vip_ans = self._ask("Private Server URL (optional, Enter=skip):")
+            new_vip_url = vip_ans or ""
         elif game_choice.isdigit() and 1 <= int(game_choice) <= len(POPULAR_GAMES):
             name, new_place_id = POPULAR_GAMES[int(game_choice) - 1]
-            print(f"Selected: {name} ({new_place_id})")
-            new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+            print(Ui.feedback("ok", f"Selected: {name} ({new_place_id})"))
+            vip_ans = self._ask("Private Server URL (optional, Enter=skip):")
+            new_vip_url = vip_ans or ""
         else:
             raw_input = (
-                input("Paste Place ID, Game URL, or Private Server URL: ").strip()
+                (self._ask("Paste Place ID, Game URL, or Private Server URL:") or "")
                 if game_choice == "m"
                 else raw_choice
             )
             if raw_input.isdigit():
                 new_place_id = raw_input
-                new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+                vip_ans = self._ask("Private Server URL (optional, Enter=skip):")
+                new_vip_url = vip_ans or ""
             elif raw_input:
                 extracted = _extract_place_id_from_url(raw_input)
                 if "privateServerLinkCode" in raw_input or "share?" in raw_input or raw_input.lower().startswith("roblox://"):
@@ -2322,14 +2928,15 @@ class ManagerTUI:
                     new_place_id = extracted
                 elif extracted:
                     new_place_id = extracted
-                    new_vip_url = input("Private Server URL (optional, Enter=skip): ").strip()
+                    vip_ans = self._ask("Private Server URL (optional, Enter=skip):")
+                    new_vip_url = vip_ans or ""
                 else:
                     new_vip_url = raw_input
 
         try:
             uri = build_launch_uri(new_place_id, new_vip_url)
         except ValueError as exc:
-            print(f"{Ansi.RED}[ERROR] {exc}{Ansi.RESET}")
+            print(Ui.feedback("err", str(exc)))
             self._pause()
             return
 
@@ -2339,317 +2946,737 @@ class ManagerTUI:
 
         self.cfg["accounts"] = accounts
         self._save()
-        print(f"{Ansi.GREEN}Saved! Launch URI: {uri}{Ansi.RESET}")
+        print(Ui.feedback("ok", f"Saved! Launch URI: {uri}"))
         self._pause()
+
+    def _send_test_discord_webhook(self) -> Tuple[str, str]:
+        shell = self._shell()
+        ram_info = get_device_ram_info(shell)
+        ss_bytes = (
+            capture_screenshot(shell)
+            if self.cfg.get("discord_attach_screenshot", True)
+            else None
+        )
+        fields: List[Tuple[str, str, bool]] = [
+            ("⚙️ Mode", f"`{self.cfg.get('mode', 'root')}`", True),
+            ("📸 Screenshot", "Attached" if ss_bytes else "Skipped/Unavailable", True),
+            ("💓 Heartbeat", f"`{self.cfg.get('discord_heartbeat_minutes', 0)}m`", True),
+        ]
+        if ram_info is not None:
+            bar = Ui.progress_bar(ram_info["used_percent"], bars=10, use_ansi=False)
+            fields.append(
+                (
+                    "🧠 Device RAM",
+                    f"`{bar}` **{ram_info['used_percent']}%** ({ram_info['available_mb']}/{ram_info['total_mb']} MB free)",
+                    False,
+                )
+            )
+        embed = build_discord_embed(
+            title="🟢 Discord Webhook Test Successful",
+            description="Roblox Auto Rejoin is connected and ready.",
+            color=DISCORD_COLOR_GREEN,
+            fields=fields,
+        )
+        ok = self.api.send_discord_webhook(
+            self.cfg["discord_webhook_url"],
+            "Test message from Roblox Auto Rejoin",
+            embed=embed,
+            image_bytes=ss_bytes,
+        )
+        if ok:
+            return ("ok", "Sent test embed to Discord!")
+        return ("err", "Failed to deliver Discord webhook.")
 
     def _menu_configure_accounts_webhook(self) -> None:
-        self._clear()
-        print(Ui.section_header("Presence API & Discord Webhook"))
         accounts = normalize_accounts(self.cfg)
-        for idx, acc in enumerate(accounts, start=1):
+        flash: Optional[Tuple[str, str]] = None
+
+        while True:
+            self._clear()
+            w = Ui.width()
+            webhook_url = str(self.cfg.get("discord_webhook_url", "")).strip()
+            ss_on = bool(self.cfg.get("discord_attach_screenshot", True))
+            hb_min = int(self.cfg.get("discord_heartbeat_minutes", 60) or 0)
+
             print(
-                f"  [{idx}] {acc['package_name']} | user={acc.get('username') or '-'} "
-                f"(id={acc.get('user_id', 0)})"
+                Ui.top(
+                    w,
+                    title="◆ PRESENCE API & DISCORD",
+                    color=Ansi.NEON_CYAN,
+                    title_color=Ansi.NEON_CYAN,
+                )
             )
-        pick = input("Package # to edit (Enter=Webhook only): ").strip()
-        if pick.isdigit() and 1 <= int(pick) <= len(accounts):
-            acc = accounts[int(pick) - 1]
-            lbl = input(f"Label (current: {acc.get('label', '')}): ").strip()
-            if lbl:
-                acc["label"] = lbl
-            uname = input(f"Roblox Username (no password/cookie) (current: {acc.get('username', '')}): ").strip()
-            if uname:
-                acc["username"] = uname
-                uid = self.api.resolve_username(uname)
-                if uid:
-                    acc["user_id"] = uid
-                    print(f"{Ansi.GREEN}Resolved User ID: {uid}{Ansi.RESET}")
+            print(
+                Ui.row(
+                    f"{Ansi.MUTED}No password or .ROBLOSECURITY cookie required{Ansi.RESET}",
+                    width=w,
+                )
+            )
+            print(
+                Ui.sep(
+                    w,
+                    title="ROBLOX ACCOUNTS (EDIT BY #)",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            for idx, acc in enumerate(accounts, start=1):
+                uname = acc.get("username") or ""
+                uid = int(acc.get("user_id", 0) or 0)
+                status = (
+                    Ui.status_pill("ok", f"ID:{uid}")
+                    if uid > 0
+                    else Ui.status_pill("muted", "NO USER")
+                )
+                title = f"{acc['package_name']} ({acc.get('label', '-')})"
+                print(Ui.menu_item(str(idx), title, right_hint=status, accent=Ansi.NEON_CYAN, width=w))
+                if uname:
+                    print(Ui.row(f"     {Ansi.MUTED}Username: {Ansi.TEXT}@{uname}{Ansi.RESET}", width=w))
+
+            print(
+                Ui.sep(
+                    w,
+                    title="DISCORD WEBHOOK",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "W",
+                    "Webhook URL",
+                    right_hint=Ui.toggle_badge(bool(webhook_url), on_text="SET", off_text="NONE"),
+                    accent=Ansi.NEON_VIOLET,
+                    width=w,
+                )
+            )
+            if webhook_url:
+                print(Ui.row(f"     {Ansi.MUTED}{self._mask_webhook(webhook_url)}{Ansi.RESET}", width=w))
+            print(
+                Ui.menu_item(
+                    "S",
+                    "Attach Screenshot (screencap)",
+                    right_hint=Ui.toggle_badge(ss_on),
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "H",
+                    "Heartbeat Summary Interval",
+                    right_hint=f"{Ansi.NEON_CYAN}{f'{hb_min} min' if hb_min > 0 else 'OFF'}{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "T",
+                    "Send Test Discord Embed",
+                    right_hint=f"{Ansi.NEON_GREEN if webhook_url else Ansi.MUTED}{'READY' if webhook_url else 'SET URL'}{Ansi.RESET}",
+                    accent=Ansi.NEON_GREEN,
+                    width=w,
+                )
+            )
+            print(Ui.soft_sep(w))
+            print(Ui.menu_item("0", "Back to Main Menu", accent=Ansi.MUTED, width=w))
+            print(Ui.bottom(w, color=Ansi.NEON_CYAN))
+
+            if flash:
+                print()
+                print(Ui.feedback(flash[0], flash[1]))
+                flash = None
+
+            raw = self._ask("Select [1-N / W / S / H / T / 0]:")
+            if raw is None or raw.lower() in ("0", ""):
+                return
+            choice = raw.lower()
+
+            if choice.isdigit() and 1 <= int(choice) <= len(accounts):
+                acc = accounts[int(choice) - 1]
+                lbl = self._ask(f"Label (current: {acc.get('label', '')}, Enter=keep):")
+                if lbl:
+                    acc["label"] = lbl
+                uname = self._ask(
+                    f"Roblox Username (current: {acc.get('username', '') or 'none'}, 'clear'=remove):"
+                )
+                if uname is not None:
+                    if uname.lower() in ("clear", "none", "-"):
+                        acc["username"] = ""
+                        acc["user_id"] = 0
+                        flash = ("warn", f"Cleared Presence user for {acc['package_name']}")
+                    elif uname:
+                        acc["username"] = uname
+                        print(Ui.feedback("info", f"Resolving @{uname} via Roblox API..."))
+                        uid = self.api.resolve_username(uname)
+                        if uid:
+                            acc["user_id"] = uid
+                            flash = ("ok", f"Resolved @{uname} -> User ID {uid}")
+                        else:
+                            manual = self._ask("Auto-resolve failed. Enter numeric User ID (Enter=skip):")
+                            if manual and manual.isdigit():
+                                acc["user_id"] = int(manual)
+                                flash = ("ok", f"Saved manual User ID {manual}")
+                            else:
+                                flash = ("warn", "Saved username without User ID")
+                self.cfg["accounts"] = accounts
+                self._save()
+            elif choice == "w":
+                wh = self._ask("Discord Webhook URL (type 'clear' to remove):")
+                if wh is not None and wh != "":
+                    if wh.lower() in ("clear", "none", "-"):
+                        self.cfg["discord_webhook_url"] = ""
+                        flash = ("warn", "Discord Webhook cleared")
+                    else:
+                        self.cfg["discord_webhook_url"] = wh
+                        flash = ("ok", "Discord Webhook updated")
+                    self._save()
+            elif choice == "s":
+                self.cfg["discord_attach_screenshot"] = not ss_on
+                self._save()
+                flash = (
+                    "ok",
+                    f"Screenshot attachment -> {'ON' if self.cfg['discord_attach_screenshot'] else 'OFF'}",
+                )
+            elif choice == "h":
+                val = self._ask(f"Heartbeat interval in minutes (0=off, current: {hb_min}):")
+                if val:
+                    try:
+                        self.cfg["discord_heartbeat_minutes"] = max(0, int(val))
+                        self._save()
+                        flash = ("ok", f"Heartbeat interval -> {self.cfg['discord_heartbeat_minutes']}m")
+                    except ValueError:
+                        flash = ("warn", "Please enter a valid number")
+            elif choice == "t":
+                if not webhook_url:
+                    flash = ("warn", "Set a Discord Webhook URL [W] first")
                 else:
-                    manual = input("Could not auto-resolve. Enter User ID (or Enter=skip): ").strip()
-                    if manual.isdigit():
-                        acc["user_id"] = int(manual)
-
-        webhook = input(
-            f"\nDiscord Webhook URL (type 'clear' to remove) (current: {self.cfg.get('discord_webhook_url', '') or 'None'}): "
-        ).strip()
-        if webhook.lower() in ("clear", "none", "-"):
-            self.cfg["discord_webhook_url"] = ""
-        elif webhook:
-            self.cfg["discord_webhook_url"] = webhook
-
-        if self.cfg.get("discord_webhook_url"):
-            cur_ss = "y" if self.cfg.get("discord_attach_screenshot", True) else "n"
-            ans_ss = input(f"Attach screenshot (screencap) to Discord alerts? (y/n) (current: {cur_ss}): ").strip().lower()
-            if ans_ss in ("y", "yes", "1", "true"):
-                self.cfg["discord_attach_screenshot"] = True
-            elif ans_ss in ("n", "no", "0", "false"):
-                self.cfg["discord_attach_screenshot"] = False
-
-            cur_hb = self.cfg.get("discord_heartbeat_minutes", 60)
-            val_hb = input(f"Heartbeat summary interval (min, 0=off) (current: {cur_hb}): ").strip()
-            if val_hb:
-                try:
-                    self.cfg["discord_heartbeat_minutes"] = max(0, int(val_hb))
-                except ValueError:
-                    print(f"{Ansi.YELLOW}Skipped heartbeat interval (not a number){Ansi.RESET}")
-
-        self.cfg["accounts"] = accounts
-        self._save()
-        print(f"{Ansi.GREEN}Saved settings.{Ansi.RESET}")
-
-        if self.cfg.get("discord_webhook_url"):
-            test_ans = input("\nSend a Test Discord Embed (+ screenshot) now? (y/N): ").strip().lower()
-            if test_ans == "y":
-                shell = self._shell()
-                ram_info = get_device_ram_info(shell)
-                ss_bytes = (
-                    capture_screenshot(shell)
-                    if self.cfg.get("discord_attach_screenshot", True)
-                    else None
-                )
-                fields: List[Tuple[str, str, bool]] = [
-                    ("⚙️ Mode", f"`{self.cfg.get('mode', 'root')}`", True),
-                    ("📸 Screenshot", "Attached" if ss_bytes else "Skipped/Unavailable", True),
-                    ("💓 Heartbeat", f"`{self.cfg.get('discord_heartbeat_minutes', 0)}m`", True),
-                ]
-                if ram_info is not None:
-                    bar = Ui.progress_bar(ram_info["used_percent"], bars=10, use_ansi=False)
-                    fields.append(
-                        (
-                            "🧠 Device RAM",
-                            f"`{bar}` **{ram_info['used_percent']}%** ({ram_info['available_mb']}/{ram_info['total_mb']} MB free)",
-                            False,
-                        )
-                    )
-                embed = build_discord_embed(
-                    title="🟢 Discord Webhook Test Successful",
-                    description="Roblox Auto Rejoin is connected and ready.",
-                    color=DISCORD_COLOR_GREEN,
-                    fields=fields,
-                )
-                ok = self.api.send_discord_webhook(
-                    self.cfg["discord_webhook_url"],
-                    "Test message from Roblox Auto Rejoin",
-                    embed=embed,
-                    image_bytes=ss_bytes,
-                )
-                if ok:
-                    print(f"{Ansi.GREEN}[OK] Sent test embed to Discord!{Ansi.RESET}")
-                else:
-                    print(f"{Ansi.RED}[FAIL] Could not send to Discord Webhook.{Ansi.RESET}")
-        self._pause()
+                    print(Ui.feedback("info", "Sending test embed to Discord..."))
+                    flash = self._send_test_discord_webhook()
 
     def _menu_settings(self) -> None:
-        self._clear()
-        print(Ui.section_header("Detection, Cache & Network Settings"))
-        prompts = [
-            ("check_interval_seconds", "Check interval (sec)", int),
-            ("join_grace_period_seconds", "Join grace period (sec)", int),
-            ("max_uptime_minutes", "Scheduled restart (min, 0=off)", int),
-            ("anti_afk_interval_seconds", "Anti-AFK tap interval (sec, 0=off)", int),
-            ("freeze_timeout_seconds", "Freeze timeout (sec)", int),
-            ("clear_cache_every_rejoins", "Auto-clear Roblox cache every N rejoins (0=off)", int),
-            ("low_ram_threshold_mb", "Low RAM threshold to clear cache (MB, 0=off)", int),
-            ("network_retry_backoff_seconds", "Network offline retry backoff (sec)", int),
-            ("max_log_size_kb", "Max log file size before rotate (KB, 0=off)", int),
+        numeric_items = [
+            ("1", "check_interval_seconds", "Check interval", "s"),
+            ("2", "join_grace_period_seconds", "Join grace period", "s"),
+            ("3", "max_uptime_minutes", "Scheduled restart", "m"),
+            ("4", "anti_afk_interval_seconds", "Anti-AFK tap interval", "s"),
+            ("5", "freeze_timeout_seconds", "Screen freeze timeout", "s"),
+            ("6", "clear_cache_every_rejoins", "Auto-clear cache", "rejoins"),
+            ("7", "low_ram_threshold_mb", "Low RAM threshold", "MB"),
+            ("8", "network_retry_backoff_seconds", "Network retry backoff", "s"),
+            ("9", "max_log_size_kb", "Max log size (rotate)", "KB"),
         ]
-        for key, label, caster in prompts:
-            cur = self.cfg.get(key)
-            val = input(f"{label} (current: {cur}): ").strip()
-            if val:
-                try:
-                    self.cfg[key] = max(0, caster(val))
-                except ValueError:
-                    print(f"{Ansi.YELLOW}Skipped {key} (not a number){Ansi.RESET}")
+        toggle_items = [
+            ("A", "check_foreground", "Foreground App Check"),
+            ("B", "enable_log_detection", "Roblox Log Error Detection"),
+            ("C", "enable_freeze_detection", "Screen Freeze Check (CPU)"),
+            ("D", "low_ram_auto_restart", "Low RAM Auto-Restart"),
+            ("E", "enable_network_check", "Internet Check Before Rejoin"),
+        ]
+        num_map = {k: (cfg_k, lbl, unit) for k, cfg_k, lbl, unit in numeric_items}
+        tog_map = {k.lower(): (cfg_k, lbl) for k, cfg_k, lbl in toggle_items}
+        flash: Optional[Tuple[str, str]] = None
 
-        for key, label in (
-            ("check_foreground", "Check foreground app (y/n)"),
-            ("enable_log_detection", "Check Roblox log errors (y/n)"),
-            ("enable_freeze_detection", "Check screen freeze via screencap [heavy CPU on VSPhone] (y/n)"),
-            ("low_ram_auto_restart", "Auto-restart Roblox when RAM stays low (y/n)"),
-            ("enable_network_check", "Check internet before rejoin (y/n)"),
-        ):
-            cur = "y" if self.cfg.get(key, False) else "n"
-            ans = input(f"{label} (current: {cur}): ").strip().lower()
-            if ans in ("y", "yes", "1", "true"):
-                self.cfg[key] = True
-            elif ans in ("n", "no", "0", "false"):
-                self.cfg[key] = False
+        while True:
+            self._clear()
+            w = Ui.width()
+            print(
+                Ui.top(
+                    w,
+                    title="◆ ENGINE SETTINGS",
+                    color=Ansi.NEON_CYAN,
+                    title_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.row(
+                    f"{Ansi.MUTED}Pick a number to edit or letter to instant-toggle{Ansi.RESET}",
+                    width=w,
+                )
+            )
+            print(
+                Ui.sep(
+                    w,
+                    title="TIMING & THRESHOLDS",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            for key, cfg_k, label, unit in numeric_items:
+                val = int(self.cfg.get(cfg_k, 0) or 0)
+                if val == 0 and cfg_k in (
+                    "max_uptime_minutes",
+                    "anti_afk_interval_seconds",
+                    "clear_cache_every_rejoins",
+                    "low_ram_threshold_mb",
+                    "max_log_size_kb",
+                ):
+                    val_str = f"{Ansi.MUTED}OFF{Ansi.RESET}"
+                elif unit == "rejoins":
+                    val_str = f"{Ansi.NEON_CYAN}Every {val}{Ansi.RESET}"
+                else:
+                    val_str = f"{Ansi.NEON_CYAN}{val} {unit}{Ansi.RESET}"
+                print(Ui.menu_item(key, label, right_hint=val_str, accent=Ansi.NEON_CYAN, width=w))
 
-        self._save()
-        print(f"{Ansi.GREEN}Saved settings.{Ansi.RESET}")
-        self._pause()
+            print(
+                Ui.sep(
+                    w,
+                    title="PROTECTION TOGGLES (INSTANT)",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            for key, cfg_k, label in toggle_items:
+                enabled = bool(self.cfg.get(cfg_k, False))
+                print(
+                    Ui.menu_item(
+                        key,
+                        label,
+                        right_hint=Ui.toggle_badge(enabled),
+                        accent=Ansi.NEON_VIOLET,
+                        width=w,
+                    )
+                )
+
+            print(Ui.soft_sep(w))
+            print(
+                Ui.split_row(
+                    f"{Ansi.BG_DARK}{Ansi.NEON_AMBER} R {Ansi.RESET} {Ansi.MUTED}Reset Defaults{Ansi.RESET}",
+                    f"{Ansi.BG_DARK}{Ansi.MUTED} 0 {Ansi.RESET} {Ansi.MUTED}Back{Ansi.RESET}",
+                    width=w,
+                )
+            )
+            print(Ui.bottom(w, color=Ansi.NEON_CYAN))
+
+            if flash:
+                print()
+                print(Ui.feedback(flash[0], flash[1]))
+                flash = None
+
+            raw = self._ask("Setting [1-9 / A-E / R / 0]:")
+            if raw is None or raw.lower() in ("0", ""):
+                return
+            choice = raw.lower()
+
+            if choice in num_map:
+                cfg_k, label, unit = num_map[choice]
+                cur = self.cfg.get(cfg_k)
+                new_val = self._ask(f"{label} ({unit}, 0=off if supported) [current: {cur}]:")
+                if new_val:
+                    try:
+                        self.cfg[cfg_k] = max(0, int(new_val))
+                        self._save()
+                        flash = ("ok", f"{label} -> {self.cfg[cfg_k]} {unit}")
+                    except ValueError:
+                        flash = ("warn", "Value must be a whole number")
+            elif choice in tog_map:
+                cfg_k, label = tog_map[choice]
+                self.cfg[cfg_k] = not bool(self.cfg.get(cfg_k, False))
+                self._save()
+                flash = ("ok", f"{label} -> {'ON' if self.cfg[cfg_k] else 'OFF'}")
+            elif choice == "r":
+                confirm = self._ask("Reset detection/cache/network settings to defaults? (y/N):")
+                if confirm and confirm.lower() == "y":
+                    for _, cfg_k, _, _ in numeric_items:
+                        self.cfg[cfg_k] = DEFAULT_CONFIG[cfg_k]
+                    for _, cfg_k, _ in toggle_items:
+                        self.cfg[cfg_k] = DEFAULT_CONFIG[cfg_k]
+                    self._save()
+                    flash = ("ok", "Restored recommended default settings")
 
     def _menu_check_and_test(self) -> None:
         self._clear()
         run_diagnostics(self.cfg)
-        ans = input("\nTest relaunching enabled game(s) now? (y/N): ").strip().lower()
-        if ans == "y":
+        ans = self._ask("Test relaunching enabled game(s) now? (y/N):")
+        if ans and ans.lower() == "y":
             shell = self._shell()
+            print()
             for acc in normalize_accounts(self.cfg):
                 if not acc.get("enabled", True):
                     continue
                 try:
                     uri = build_launch_uri(acc.get("place_id", ""), acc.get("private_server_url", ""))
                 except ValueError as exc:
-                    print(f"{Ansi.RED}[{acc['package_name']}] Skipped: {exc}{Ansi.RESET}")
+                    print(Ui.feedback("err", f"[{acc['package_name']}] Skipped: {exc}"))
                     continue
+                print(Ui.feedback("info", f"Launching {acc['package_name']}..."))
                 mon = RobloxClientMonitor(shell, acc["package_name"], uri)
                 ok = mon.relaunch("Manual test launch")
                 if ok:
-                    print(f"{Ansi.GREEN}[{acc['package_name']}] Launch OK{Ansi.RESET}")
+                    print(Ui.feedback("ok", f"[{acc['package_name']}] Launch OK"))
                 else:
                     print(
-                        f"{Ansi.RED}[{acc['package_name']}] Launch FAILED: "
-                        f"{mon.last_launch_error or 'unknown error'}{Ansi.RESET}"
+                        Ui.feedback(
+                            "err",
+                            f"[{acc['package_name']}] Launch FAILED: {mon.last_launch_error or 'unknown error'}",
+                        )
                     )
         self._pause()
 
     def _menu_update_from_github(self) -> None:
         self._clear()
-        print(Ui.section_header("Update Script from GitHub"))
+        w = Ui.width()
         default_url = (
             str(self.cfg.get("update_url") or "").strip()
             or os.environ.get("REJOIN_UPDATE_URL", "").strip()
             or DEFAULT_CONFIG["update_url"]
         )
-        url = input(f"Raw URL (Enter=default): ").strip() or default_url
+        target = Path(__file__).resolve()
+        print(Ui.top(w, title="◆ UPDATE FROM GITHUB", color=Ansi.NEON_CYAN, title_color=Ansi.NEON_CYAN))
+        print(Ui.kv_row("Script", f"{Ansi.TEXT}{target.name}{Ansi.RESET}", width=w))
+        print(Ui.kv_row("Source", f"{Ansi.NEON_TEAL}{default_url}{Ansi.RESET}", width=w))
+        print(Ui.bottom(w, color=Ansi.NEON_CYAN))
+
+        raw_url = self._ask("Raw GitHub URL (Enter=default, 'q'=cancel):")
+        if raw_url is None or raw_url.lower() == "q":
+            return
+        url = raw_url or default_url
         if not url:
-            print(f"{Ansi.YELLOW}No update URL provided.{Ansi.RESET}")
+            print(Ui.feedback("warn", "No update URL provided."))
             self._pause()
             return
 
+        print(Ui.feedback("info", "Downloading latest rejoin.py..."))
         try:
             req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 content = resp.read().decode("utf-8", errors="replace")
             if not content.startswith("#!/usr/bin/env python3") or "def main(" not in content:
                 raise ValueError("Downloaded file is not a valid rejoin.py script")
-            target = Path(__file__).resolve()
             target.write_text(content, encoding="utf-8")
             self.cfg["update_url"] = url
             self._save()
-            print(f"{Ansi.GREEN}Updated {target.name}! Please restart the script.{Ansi.RESET}")
+            print(Ui.feedback("ok", f"Updated {target.name} successfully! Please restart the script."))
         except (urllib.error.URLError, ValueError, OSError) as exc:
-            print(f"{Ansi.RED}[ERROR] Update failed: {exc}{Ansi.RESET}")
+            print(Ui.feedback("err", f"Update failed: {exc}"))
         self._pause()
 
     def _menu_mode_and_adb(self) -> None:
+        flash: Optional[Tuple[str, str]] = None
+
         while True:
             self._clear()
-            print(Ui.section_header("Root / ADB Mode Settings"))
-            print(f" Current mode : {Ansi.WHITE}{self.cfg.get('mode', 'root')}{Ansi.RESET}")
-            print(f" ADB serial   : {self.cfg.get('adb_serial') or 'Auto (single device)'}")
+            w = Ui.width()
+            cur_mode = str(self.cfg.get("mode", "root")).upper()
+            mode_pill = Ui.badge(cur_mode, fg=Ansi.NEON_CYAN, bg=Ansi.BG_CYAN, bold=True)
             devices = list_adb_devices()
+
+            print(
+                Ui.top(
+                    w,
+                    title="◆ ROOT / ADB MODE",
+                    color=Ansi.NEON_CYAN,
+                    title_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.split_row(
+                    f"{Ansi.MUTED}Execution transport & device link{Ansi.RESET}",
+                    mode_pill,
+                    width=w,
+                )
+            )
+            print(
+                Ui.sep(
+                    w,
+                    title="CONNECTION",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.kv_row(
+                    "Serial",
+                    f"{Ansi.TEXT}{self.cfg.get('adb_serial') or 'Auto (single device)'}{Ansi.RESET}",
+                    width=w,
+                )
+            )
             if devices:
-                print(" ADB devices:")
                 for serial, state in devices:
-                    color = Ansi.GREEN if state == "device" else Ansi.YELLOW
-                    print(f"   - {serial} ({color}{state}{Ansi.RESET})")
+                    kind = "ok" if state == "device" else "warn"
+                    print(
+                        Ui.split_row(
+                            f"  {Ansi.NEON_CYAN}•{Ansi.RESET} {Ansi.TEXT}{serial}{Ansi.RESET}",
+                            Ui.status_pill(kind, state.upper()),
+                            width=w,
+                        )
+                    )
             else:
-                print(f" ADB devices  : {Ansi.DIM}None connected{Ansi.RESET}")
+                print(Ui.kv_row("ADB List", f"{Ansi.MUTED}No devices connected{Ansi.RESET}", width=w))
 
-            print("\n  [1] Switch to ADB Mode (No-Root / Emulator)")
-            print("  [2] Switch to Root Mode (su / Magisk)")
-            print("  [3] Auto-Connect ADB (Emulator ports)")
-            print("  [4] Manual ADB Connect (IP:PORT)")
-            print("  [5] Pair Wireless Debugging (Android 11+)")
-            print("  [6] Select ADB Serial (Multi-instance)")
-            print("  [0] Back to Main Menu")
+            print(
+                Ui.sep(
+                    w,
+                    title="ACTIONS",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "1",
+                    "Switch to ADB Mode",
+                    right_hint=f"{Ansi.MUTED}No-Root / Emulator{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "2",
+                    "Switch to Root Mode",
+                    right_hint=f"{Ansi.MUTED}su / Magisk{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "3",
+                    "Auto-Connect ADB",
+                    right_hint=f"{Ansi.NEON_GREEN}Scan Ports{Ansi.RESET}",
+                    accent=Ansi.NEON_GREEN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "4",
+                    "Manual ADB Connect",
+                    right_hint=f"{Ansi.MUTED}IP:PORT{Ansi.RESET}",
+                    accent=Ansi.NEON_VIOLET,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "5",
+                    "Pair Wireless Debugging",
+                    right_hint=f"{Ansi.MUTED}Android 11+{Ansi.RESET}",
+                    accent=Ansi.NEON_VIOLET,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "6",
+                    "Select ADB Serial",
+                    right_hint=f"{Ansi.MUTED}Multi-instance{Ansi.RESET}",
+                    accent=Ansi.NEON_BLUE,
+                    width=w,
+                )
+            )
+            print(Ui.soft_sep(w))
+            print(Ui.menu_item("0", "Back to Main Menu", accent=Ansi.MUTED, width=w))
+            print(Ui.bottom(w, color=Ansi.NEON_CYAN))
 
-            sub = input("\nSelect [0-6]: ").strip()
-            if sub in ("0", ""):
+            if flash:
+                print()
+                print(Ui.feedback(flash[0], flash[1]))
+                flash = None
+
+            sub = self._ask("Select [0-6]:")
+            if sub is None or sub in ("0", ""):
                 return
             if sub == "1":
                 self.cfg["mode"] = "adb"
                 self._save()
-                print(f"{Ansi.GREEN}Switched to ADB mode.{Ansi.RESET}")
-                self._pause()
+                flash = ("ok", "Switched to ADB mode")
             elif sub == "2":
                 self.cfg["mode"] = "root"
                 self._save()
-                print(f"{Ansi.GREEN}Switched to Root mode.{Ansi.RESET}")
-                self._pause()
+                flash = ("ok", "Switched to Root mode")
             elif sub == "3":
                 self.cfg["mode"] = "adb"
+                print(Ui.feedback("info", "Scanning emulator & local ADB ports..."))
                 found = auto_connect_adb()
                 if found:
                     if len(found) == 1 and not self.cfg.get("adb_serial"):
                         self.cfg["adb_serial"] = found[0]
                     self._save()
-                    print(f"{Ansi.GREEN}Connected ADB: {', '.join(found)}{Ansi.RESET}")
+                    flash = ("ok", f"Connected ADB: {', '.join(found)}")
                 else:
-                    print(f"{Ansi.YELLOW}No ADB devices found. Enable ADB Debugging in your Emulator/Phone.{Ansi.RESET}")
-                self._pause()
+                    flash = ("warn", "No ADB devices found. Enable ADB Debugging first.")
             elif sub == "4":
-                target = input("Enter IP:PORT (e.g. 127.0.0.1:5555): ").strip()
-                ok, msg = adb_connect(target)
-                print(f"{Ansi.GREEN if ok else Ansi.RED}{msg}{Ansi.RESET}")
-                if ok:
-                    self.cfg["mode"] = "adb"
-                    self.cfg["adb_serial"] = target
-                    self._save()
-                self._pause()
+                target = self._ask("Enter IP:PORT (e.g. 127.0.0.1:5555):")
+                if target:
+                    ok, msg = adb_connect(target)
+                    if ok:
+                        self.cfg["mode"] = "adb"
+                        self.cfg["adb_serial"] = target
+                        self._save()
+                        flash = ("ok", msg)
+                    else:
+                        flash = ("err", msg)
             elif sub == "5":
-                pair_target = input("Pairing IP:PORT (from Wireless Debugging): ").strip()
-                pair_code = input("6-digit pairing code: ").strip()
-                ok, msg = adb_pair(pair_target, pair_code)
-                print(f"{Ansi.GREEN if ok else Ansi.RED}{msg}{Ansi.RESET}")
-                if ok:
-                    conn_target = input("Connect IP:PORT (main Wireless Debugging port): ").strip()
-                    if conn_target:
-                        c_ok, c_msg = adb_connect(conn_target)
-                        print(f"{Ansi.GREEN if c_ok else Ansi.RED}{c_msg}{Ansi.RESET}")
-                        if c_ok:
-                            self.cfg["mode"] = "adb"
-                            self.cfg["adb_serial"] = conn_target
-                            self._save()
-                self._pause()
+                pair_target = self._ask("Pairing IP:PORT (from Wireless Debugging):")
+                pair_code = self._ask("6-digit pairing code:") if pair_target else None
+                if pair_target and pair_code:
+                    ok, msg = adb_pair(pair_target, pair_code)
+                    if ok:
+                        print(Ui.feedback("ok", msg))
+                        conn_target = self._ask("Connect IP:PORT (main Wireless Debugging port):")
+                        if conn_target:
+                            c_ok, c_msg = adb_connect(conn_target)
+                            if c_ok:
+                                self.cfg["mode"] = "adb"
+                                self.cfg["adb_serial"] = conn_target
+                                self._save()
+                                flash = ("ok", c_msg)
+                            else:
+                                flash = ("err", c_msg)
+                        else:
+                            flash = ("ok", msg)
+                    else:
+                        flash = ("err", msg)
             elif sub == "6":
                 ready = [s for s, st in list_adb_devices() if st == "device"]
                 if not ready:
-                    print(f"{Ansi.YELLOW}No ready ADB devices found.{Ansi.RESET}")
+                    flash = ("warn", "No ready ADB devices found.")
                 else:
                     for idx, s in enumerate(ready, start=1):
-                        print(f"  [{idx}] {s}")
-                    pick = input("Select # (Enter=Auto): ").strip()
-                    if pick == "":
-                        self.cfg["adb_serial"] = ""
-                    elif pick.isdigit() and 1 <= int(pick) <= len(ready):
-                        self.cfg["adb_serial"] = ready[int(pick) - 1]
-                    self._save()
-                self._pause()
+                        print(f"  {Ansi.NEON_CYAN}[{idx}]{Ansi.RESET} {s}")
+                    pick = self._ask("Select # (Enter=Auto):")
+                    if pick is not None:
+                        if pick == "":
+                            self.cfg["adb_serial"] = ""
+                            flash = ("ok", "ADB serial set to Auto")
+                        elif pick.isdigit() and 1 <= int(pick) <= len(ready):
+                            self.cfg["adb_serial"] = ready[int(pick) - 1]
+                            flash = ("ok", f"ADB serial -> {self.cfg['adb_serial']}")
+                        self._save()
 
     def run(self) -> int:
         while True:
             self._clear()
             w = Ui.width()
-            self._print_banner()
-            print(Ui.sep(w, title="CONTROL", color=Ansi.CYAN))
+            info = self._print_banner()
+            interval_s = int(float(self.cfg.get("check_interval_seconds", 15) or 15))
+            cache_n = int(self.cfg.get("clear_cache_every_rejoins", 0) or 0)
+            engine_hint = f"{interval_s}s" + (f" • /{cache_n}" if cache_n > 0 else "")
+
             print(
-                Ui.row(
-                    f"{Ansi.GREEN}{Ansi.BOLD}[1]{Ansi.RESET} {Ansi.BOLD}{Ansi.GREEN}▸ Start Auto Rejoin (Live Dashboard){Ansi.RESET}",
+                Ui.sep(
+                    w,
+                    title="CONTROL",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_GREEN,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "1",
+                    "▸ Start Auto Rejoin",
+                    right_hint=Ui.status_pill("ok", "LIVE"),
+                    accent=Ansi.NEON_GREEN,
+                    width=w,
+                    highlight=True,
+                )
+            )
+            print(
+                Ui.sep(
+                    w,
+                    title="CONFIGURATION",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "2",
+                    "Packages & Clones",
+                    right_hint=f"{Ansi.NEON_GREEN}{info['enabled_count']}/{info['total_count']} ON{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
                     width=w,
                 )
             )
-            print(Ui.sep(w, title="SETUP", color=Ansi.CYAN))
-            print(Ui.row(f"{Ansi.CYAN}[2]{Ansi.RESET} Scan Roblox / Cloned Packages", width=w))
-            print(Ui.row(f"{Ansi.CYAN}[3]{Ansi.RESET} Set Game / Search Map / VIP Link", width=w))
-            print(Ui.row(f"{Ansi.CYAN}[4]{Ansi.RESET} Presence API & Discord Webhook", width=w))
-            print(Ui.row(f"{Ansi.CYAN}[5]{Ansi.RESET} Detection, Cache & Network Settings", width=w))
-            print(Ui.sep(w, title="TOOLS", color=Ansi.CYAN))
-            print(Ui.row(f"{Ansi.BLUE}[6]{Ansi.RESET} Run Diagnostics & Test Launch", width=w))
-            print(Ui.row(f"{Ansi.BLUE}[7]{Ansi.RESET} Update Script from GitHub", width=w))
-            print(Ui.row(f"{Ansi.BLUE}[8]{Ansi.RESET} Root / ADB Mode (No-Root / Emulator)", width=w))
-            print(Ui.row(f"{Ansi.GRAY}[0]{Ansi.RESET} {Ansi.DIM}Exit{Ansi.RESET}", width=w))
-            print(Ui.bottom(w, color=Ansi.CYAN))
+            print(
+                Ui.menu_item(
+                    "3",
+                    "Game / Search / VIP Link",
+                    right_hint=f"{Ansi.MUTED}{Ui.truncate(info['target_summary'], 18)}{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "4",
+                    "Presence API & Discord",
+                    right_hint=Ui.toggle_badge(info["webhook_set"], on_text="ON", off_text="OFF"),
+                    accent=Ansi.NEON_VIOLET,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "5",
+                    "Detection, Cache & Net",
+                    right_hint=f"{Ansi.NEON_TEAL}{engine_hint}{Ansi.RESET}",
+                    accent=Ansi.NEON_CYAN,
+                    width=w,
+                )
+            )
+            print(
+                Ui.sep(
+                    w,
+                    title="TOOLS",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_BLUE,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "6",
+                    "Diagnostics & Test Launch",
+                    right_hint=f"{Ansi.MUTED}Check{Ansi.RESET}",
+                    accent=Ansi.NEON_BLUE,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "7",
+                    "Update from GitHub",
+                    right_hint=f"{Ansi.MUTED}Sync{Ansi.RESET}",
+                    accent=Ansi.NEON_BLUE,
+                    width=w,
+                )
+            )
+            print(
+                Ui.menu_item(
+                    "8",
+                    "Root / ADB Mode",
+                    right_hint=f"{Ansi.NEON_CYAN}{info['mode_str']}{Ansi.RESET}",
+                    accent=Ansi.NEON_BLUE,
+                    width=w,
+                )
+            )
+            print(Ui.soft_sep(w))
+            print(
+                Ui.menu_item(
+                    "0",
+                    "Exit",
+                    right_hint=f"{Ansi.SUBTLE}Quit{Ansi.RESET}",
+                    accent=Ansi.MUTED,
+                    width=w,
+                )
+            )
+            print(Ui.bottom(w, color=Ansi.NEON_CYAN))
 
-            try:
-                choice = input(f"\n{Ansi.CYAN}▸ Select [0-8]:{Ansi.RESET} ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
+            choice = self._ask("Select [0-8]:")
+            if choice is None or choice == "0":
                 return 0
-
             if choice == "1":
                 self._menu_start_dashboard()
             elif choice == "2":
@@ -2666,51 +3693,56 @@ class ManagerTUI:
                 self._menu_update_from_github()
             elif choice == "8":
                 self._menu_mode_and_adb()
-            elif choice == "0":
-                return 0
 
 
 def run_setup_wizard(config_path: Path) -> int:
-    print("=== Roblox Auto Rejoin Quick Setup ===")
+    w = Ui.width()
+    print(
+        Ui.section_header(
+            "ROBLOX AUTO REJOIN QUICK SETUP",
+            subtitle="Press Enter to keep current defaults",
+            width=w,
+        )
+    )
     existing = load_config(config_path) if config_path.exists() else dict(DEFAULT_CONFIG)
 
-    mode = input(f"Mode [root/adb] (current: {existing['mode']}): ").strip()
+    mode = input(Ui.prompt_str(f"Mode [root/adb] (current: {existing['mode']}):")).strip()
     if mode:
         existing["mode"] = mode.lower()
 
     if existing["mode"] == "adb":
         serial = input(
-            f"ADB Serial (Enter=auto) (current: {existing['adb_serial']}): "
+            Ui.prompt_str(f"ADB Serial (Enter=auto) (current: {existing['adb_serial']}):")
         ).strip()
         existing["adb_serial"] = serial
 
     pkg = input(
-        f"Roblox Package Name (current: {existing['package_name']}): "
+        Ui.prompt_str(f"Roblox Package Name (current: {existing['package_name']}):")
     ).strip()
     if pkg:
         existing["package_name"] = pkg
 
     place_id = input(
-        f"Place ID or Game URL (Enter=skip) (current: {existing['place_id']}): "
+        Ui.prompt_str(f"Place ID or Game URL (Enter=skip) (current: {existing['place_id']}):")
     ).strip()
     if place_id:
         extracted = _extract_place_id_from_url(place_id)
         existing["place_id"] = extracted or place_id
 
     vip_url = input(
-        f"Private Server URL (Enter=skip) (current: {existing['private_server_url']}): "
+        Ui.prompt_str(f"Private Server URL (Enter=skip) (current: {existing['private_server_url']}):")
     ).strip()
     if vip_url:
         existing["private_server_url"] = vip_url
 
     try:
         uri = build_launch_uri(existing.get("place_id", ""), existing.get("private_server_url", ""))
-        print(f"Launch URI: {uri}")
+        print(Ui.feedback("ok", f"Launch URI: {uri}"))
     except ValueError as exc:
-        print(f"Warning: {exc}", file=sys.stderr)
+        print(Ui.feedback("warn", str(exc)), file=sys.stderr)
 
     username = input(
-        f"Roblox Username for Presence API (optional) (current: {existing['username']}): "
+        Ui.prompt_str(f"Roblox Username for Presence API (optional) (current: {existing['username']}):")
     ).strip()
     if username:
         existing["username"] = username
@@ -2718,14 +3750,16 @@ def run_setup_wizard(config_path: Path) -> int:
         resolved_id = api.resolve_username(username)
         if resolved_id:
             existing["user_id"] = resolved_id
-            print(f"Resolved User ID: {resolved_id}")
+            print(Ui.feedback("ok", f"Resolved User ID: {resolved_id}"))
         else:
-            manual_id = input("Could not resolve automatically. Enter User ID (Enter=skip): ").strip()
+            manual_id = input(
+                Ui.prompt_str("Could not resolve automatically. Enter User ID (Enter=skip):")
+            ).strip()
             if manual_id.isdigit():
                 existing["user_id"] = int(manual_id)
 
     webhook = input(
-        f"Discord Webhook URL (optional) (current: {existing['discord_webhook_url']}): "
+        Ui.prompt_str(f"Discord Webhook URL (optional) (current: {existing['discord_webhook_url']}):")
     ).strip()
     if webhook:
         existing["discord_webhook_url"] = webhook
@@ -2743,80 +3777,144 @@ def run_setup_wizard(config_path: Path) -> int:
         )
 
     save_config(config_path, existing)
-    print(f"\nSaved config to: {config_path}")
-    print("Next steps:")
-    print(f"  1. Open Manager : python rejoin.py --config {config_path.name}")
-    print(f"  2. Diagnostics  : python rejoin.py --config {config_path.name} --check")
-    print(f"  3. Direct Start : python rejoin.py --config {config_path.name} --start")
+    print()
+    print(Ui.top(w, title="SETUP COMPLETE", color=Ansi.NEON_GREEN, title_color=Ansi.NEON_GREEN))
+    print(Ui.kv_row("Config", f"{Ansi.TEXT}{config_path.name}{Ansi.RESET}", width=w, border_color=Ansi.NEON_GREEN))
+    print(Ui.kv_row("Manager", f"{Ansi.NEON_CYAN}python rejoin.py --config {config_path.name}{Ansi.RESET}", width=w, border_color=Ansi.NEON_GREEN))
+    print(Ui.kv_row("Check", f"{Ansi.NEON_CYAN}python rejoin.py --config {config_path.name} --check{Ansi.RESET}", width=w, border_color=Ansi.NEON_GREEN))
+    print(Ui.kv_row("Start", f"{Ansi.NEON_GREEN}python rejoin.py --config {config_path.name} --start{Ansi.RESET}", width=w, border_color=Ansi.NEON_GREEN))
+    print(Ui.bottom(w, color=Ansi.NEON_GREEN))
     return 0
 
 
 def run_diagnostics(cfg: Dict[str, Any]) -> int:
-    print("=== Roblox Auto Rejoin Diagnostics ===")
+    w = Ui.width()
     all_ok = True
+    passed = 0
+    warned = 0
+    failed = 0
+
+    def _emit(kind: str, label: str, detail: str) -> None:
+        nonlocal passed, warned, failed
+        if kind == "ok":
+            passed += 1
+            pill = Ui.status_pill("ok", "PASS")
+        elif kind == "warn":
+            warned += 1
+            pill = Ui.status_pill("warn", "WARN")
+        elif kind == "fail":
+            failed += 1
+            pill = Ui.status_pill("fail", "FAIL")
+        else:
+            pill = Ui.status_pill("muted", "SKIP")
+        print(Ui.split_row(f"{Ansi.TEXT}{label}{Ansi.RESET}", pill, width=w))
+        if detail:
+            print(Ui.row(f"  {Ansi.MUTED}↳ {detail}{Ansi.RESET}", width=w))
+
+    print(
+        Ui.top(
+            w,
+            title="◆ SYSTEM DIAGNOSTICS",
+            color=Ansi.NEON_CYAN,
+            title_color=Ansi.NEON_CYAN,
+        )
+    )
+    print(
+        Ui.sep(
+            w,
+            title="ENVIRONMENT",
+            color=Ansi.SUBTLE,
+            title_color=Ansi.NEON_VIOLET,
+            border_color=Ansi.NEON_CYAN,
+        )
+    )
 
     shell = ShellRunner(mode=cfg["mode"], adb_serial=cfg.get("adb_serial", ""))
     access_ok, access_msg = shell.check_access()
-    print(f"[{'OK' if access_ok else 'FAIL'}] {cfg['mode']} access: {access_msg or 'no output'}")
+    _emit("ok" if access_ok else "fail", f"{str(cfg['mode']).upper()} Access", access_msg or "no output")
     if not access_ok:
         all_ok = False
 
     ram_info = get_device_ram_info(shell) if access_ok else None
     if ram_info is not None:
-        print(
-            f"[OK] Device RAM: {ram_info['available_mb']} / {ram_info['total_mb']} MB free "
-            f"({ram_info['used_percent']}% used)"
-        )
+        pct = ram_info["used_percent"]
+        avail = ram_info["available_mb"]
+        total = ram_info["total_mb"]
+        low_thresh = int(cfg.get("low_ram_threshold_mb", 300) or 0)
+        r_col = Ansi.NEON_CORAL if (low_thresh > 0 and avail < low_thresh) else (Ansi.NEON_AMBER if avail < 500 else Ansi.NEON_GREEN)
+        bar = Ui.progress_bar(pct, bars=8, fill_color=r_col, empty_color=Ansi.SUBTLE)
+        _emit("ok", "Device RAM", f"[{bar}] {pct}% • {avail}/{total} MB free")
     elif access_ok:
-        print("[SKIP] Device RAM: /proc/meminfo unavailable")
+        _emit("skip", "Device RAM", "/proc/meminfo unavailable")
 
     api = RobloxApiClient()
     net_ok = api.check_internet()
-    print(f"[{'OK' if net_ok else 'WARN'}] Internet connectivity: {'reachable' if net_ok else 'offline/unreachable'}")
+    _emit(
+        "ok" if net_ok else "warn",
+        "Internet Connectivity",
+        "Reachable" if net_ok else "Offline / Unreachable",
+    )
 
     webhook = str(cfg.get("discord_webhook_url", "")).strip()
     if webhook:
         ss_state = "ON" if cfg.get("discord_attach_screenshot", True) else "OFF"
         hb_min = int(cfg.get("discord_heartbeat_minutes", 0) or 0)
-        print(f"[OK] Discord Webhook: configured (screenshot={ss_state}, heartbeat={hb_min}m)")
+        _emit("ok", "Discord Webhook", f"Configured (screenshot={ss_state}, heartbeat={hb_min}m)")
     else:
-        print("[SKIP] Discord Webhook: not configured")
+        _emit("skip", "Discord Webhook", "Not configured")
 
     accounts = [a for a in normalize_accounts(cfg) if a.get("enabled", True)]
     if not accounts:
-        print("[FAIL] No enabled accounts found (enabled=true)")
-        return 1
+        _emit("fail", "Enabled Accounts", "No enabled accounts found (enabled=true)")
+        all_ok = False
+    else:
+        for acc in accounts:
+            pkg = acc["package_name"]
+            print(
+                Ui.sep(
+                    w,
+                    title=f"PACKAGE: {pkg}",
+                    color=Ansi.SUBTLE,
+                    title_color=Ansi.NEON_VIOLET,
+                    border_color=Ansi.NEON_CYAN,
+                )
+            )
+            try:
+                uri = build_launch_uri(acc.get("place_id", ""), acc.get("private_server_url", ""))
+                _emit("ok", "Launch URI", uri)
+            except ValueError as exc:
+                _emit("fail", "Launch URI", str(exc))
+                uri = ""
+                all_ok = False
 
-    for acc in accounts:
-        pkg = acc["package_name"]
-        print(f"\n--- Package: {pkg} ---")
-        try:
-            uri = build_launch_uri(acc.get("place_id", ""), acc.get("private_server_url", ""))
-            print(f"[OK] Launch URI: {uri}")
-        except ValueError as exc:
-            print(f"[FAIL] Launch URI: {exc}")
-            uri = ""
-            all_ok = False
+            monitor = RobloxClientMonitor(shell=shell, package_name=pkg, launch_uri=uri)
+            pkg_ok = monitor.is_package_installed()
+            _emit("ok" if pkg_ok else "fail", "Package Installed", "Installed" if pkg_ok else "Not found")
+            if not pkg_ok:
+                all_ok = False
 
-        monitor = RobloxClientMonitor(shell=shell, package_name=pkg, launch_uri=uri)
-        pkg_ok = monitor.is_package_installed()
-        print(f"[{'OK' if pkg_ok else 'FAIL'}] Package {pkg}: {'installed' if pkg_ok else 'not found'}")
-        if not pkg_ok:
-            all_ok = False
+            user_id = int(acc.get("user_id", 0) or 0)
+            if not user_id and acc.get("username"):
+                user_id = api.resolve_username(acc["username"]) or 0
 
-        user_id = int(acc.get("user_id", 0) or 0)
-        if not user_id and acc.get("username"):
-            user_id = api.resolve_username(acc["username"]) or 0
-
-        if user_id > 0:
-            presence = api.get_user_presence(user_id)
-            if presence is not None:
-                print(f"[OK] Roblox Presence API (userId={user_id}): userPresenceType={presence}")
+            if user_id > 0:
+                presence = api.get_user_presence(user_id)
+                if presence is not None:
+                    _emit("ok", f"Presence API (ID={user_id})", f"userPresenceType={presence}")
+                else:
+                    _emit("warn", f"Presence API (ID={user_id})", "Request failed")
             else:
-                print(f"[WARN] Roblox Presence API (userId={user_id}): request failed")
-        else:
-            print("[SKIP] Roblox Presence API: no username/user_id set")
+                _emit("skip", "Presence API", "No username / user_id set")
 
+    print(Ui.sep(w, color=Ansi.NEON_CYAN))
+    summary = (
+        f"{Ansi.NEON_GREEN}✔ {passed} Pass{Ansi.RESET}  "
+        f"{Ansi.NEON_AMBER}▲ {warned} Warn{Ansi.RESET}  "
+        f"{Ansi.NEON_CORAL}✖ {failed} Fail{Ansi.RESET}"
+    )
+    overall = Ui.status_pill("ok", "HEALTHY") if all_ok else Ui.status_pill("fail", "ISSUES")
+    print(Ui.split_row(summary, overall, width=w))
+    print(Ui.bottom(w, color=Ansi.NEON_CYAN))
     return 0 if all_ok else 1
 
 
@@ -2842,6 +3940,7 @@ def _ensure_android_system_path() -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     _ensure_android_system_path()
+    _enable_windows_ansi()
     parser = argparse.ArgumentParser(
         description="Roblox Auto Rejoin Manager for Android (Root / Cloud Phone / ADB)"
     )
